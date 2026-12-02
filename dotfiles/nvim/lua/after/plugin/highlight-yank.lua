@@ -1,7 +1,16 @@
-local function highlight_yank()
-    local group = (vim.fn['hlexists']('HighlightedyankRegion') > 0 and 'HighlightedyankRegion' or 'IncSearch')
-    local opts = { higroup = group, timeout = 200 }
-    vim.highlight.on_yank(opts)
-end
+local flash = require("helpers.selection_flash")
 
-vim.api.nvim_create_autocmd('TextYankPost', { callback = highlight_yank })
+vim.api.nvim_create_autocmd("TextYankPost", {
+    group = vim.api.nvim_create_augroup("HighlightYank", { clear = true }),
+    callback = function(args)
+        local event = vim.v.event
+        if event.operator ~= "y" or event.regtype == "" or vim.fn.reg_executing() ~= "" then return end
+
+        local region = vim.fn.getregionpos(vim.fn.getpos("'["), vim.fn.getpos("']"), {
+            type = event.regtype,
+            exclusive = false,
+            eol = true,
+        })
+        flash.show(args.buf, region, event.regtype, "yank")
+    end,
+})

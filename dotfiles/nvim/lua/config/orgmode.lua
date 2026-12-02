@@ -2,17 +2,75 @@ local orgmode = require('orgmode')
 local path = require('helpers.path')
 local khalorg = require('khalorg')
 
-local dropbox_home = path.join(path.home(), 'dropbox')
-local dropbox_org = path.join(dropbox_home, 'org')
-local main = path.join(dropbox_org, 'main.org')
-local personal = path.join(dropbox_org, 'personal.org')
-local gedachten = path.join(dropbox_org, 'gedachten.org')
-local komeco = path.join(dropbox_org, 'komeco.org')
-local outlook_personal = path.join(dropbox_org, 'outlook_personal.org')
-local outlook_work = path.join(dropbox_org, 'outlook_work.org')
-
+local notes = path.join(path.home(), 'Files', 'Notes')
+local main = path.join(notes, 'main.org')
+local personal = path.join(notes, 'personal.org')
+local gedachten = path.join(notes, 'gedachten.org')
+local komeco = path.join(notes, 'komeco.org')
+local data_home = vim.env.XDG_DATA_HOME
+if not data_home or data_home == '' then data_home = path.join(path.home(), '.local', 'share') end
+local calendar_home = path.join(data_home, 'khalorg')
+local agenda_dir = path.join(calendar_home, 'agendas')
+local inbox_dir = path.join(calendar_home, 'inbox')
+local outlook_personal = path.join(agenda_dir, 'outlook_personal.org')
+local outlook_work = path.join(agenda_dir, 'outlook_work.org')
+vim.fn.mkdir(inbox_dir, 'p')
 khalorg.setup({
+    executable = 'khalorg-local',
     calendar = 'outlook_personal',
+    write_uid = true,
+    calendars = {
+        outlook_personal = { org_file = outlook_personal },
+        outlook_work = { org_file = outlook_work },
+    },
+    sync = { start = 'today', stop = '365d', delete_on_sync = false },
+})
+
+-- Keep file routing and refresh policy here; the plugin owns calendar operations.
+local function handle_sync_result(result)
+    if result.code ~= 0 then
+        vim.notify('The local edit remains saved in khal. Outlook sync failed; retry mycalsync, not event creation.\n'
+            .. (result.stderr or ''), vim.log.levels.ERROR)
+        return
+    end
+    vim.notify('Local calendars synchronized with Outlook.')
+    vim.cmd('checktime')
+end
+
+local function sync_calendars()
+    vim.system({ 'mycalsync', '--verbose' }, { text = true }, vim.schedule_wrap(handle_sync_result))
+end
+
+local function run_calendar_action(method, calendar)
+    if not calendar then return end
+    khalorg[method]({
+        calendar = calendar,
+        on_complete = function(result)
+            if result.code == 0 and method ~= 'list' then sync_calendars() end
+        end,
+    })
+end
+
+local function select_calendar(callback)
+    local name = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t:r')
+    if name == 'outlook_personal' or name == 'outlook_work' then
+        callback(name)
+    else
+        vim.ui.select({ 'outlook_personal', 'outlook_work' }, { prompt = 'Calendar:' }, callback)
+    end
+end
+
+local function calendar_action(method)
+    return function()
+        select_calendar(function(calendar) run_calendar_action(method, calendar) end)
+    end
+end
+
+-- Allow an editable copy, but protect generated files from an accidental :write.
+vim.api.nvim_create_autocmd({ 'BufReadPost', 'BufNewFile' }, {
+    group = vim.api.nvim_create_augroup('LocalCalendarAgendas', { clear = true }),
+    pattern = { outlook_personal, outlook_work },
+    callback = function(args) vim.bo[args.buf].readonly = true end,
 })
 
 local template_gedachte = [[
@@ -69,11 +127,27 @@ local template_komeco = [[
 - [ ]
 ]]
 
+local template_event = table.concat({
+    '* %?',
+    '  %^{Event date and time}T',
+    '  :PROPERTIES:',
+    '  :ATTENDEES:',
+    '  :LOCATION:',
+    '  :ORGANIZER:',
+    '  :STATUS:',
+    '  :UID:',
+    '  :URL:',
+    '  :UNTIL:',
+    '  :END:',
+    '',
+}, '\n')
+
 local custom_exports = {
-    n = { label = 'Add a new khal item', action = khalorg.new },
-    d = { label = 'Delete a khal item', action = khalorg.delete },
-    e = { label = 'Edit properties of a khal item', action = khalorg.edit },
-    E = { label = 'Edit properties & dates of a khal item', action = khalorg.edit_all }
+    n = { label = 'Create a local calendar event', action = calendar_action('new') },
+    e = { label = 'Edit event properties', action = calendar_action('edit') },
+    E = { label = 'Edit event properties and dates', action = calendar_action('edit_all') },
+    L = { label = 'List calendar events in an editable buffer', action = calendar_action('list') },
+    C = { label = 'Choose a calendar to list', action = function() vim.cmd('KhalorgCalendar') end },
 }
 
 local mappings = {
@@ -100,10 +174,14 @@ local templates = {
         target = komeco
     },
     e = {
-        description = 'Event',
-        template =
-        '*\n\n:PROPERTIES:\n:ATTENDEES: \n:LOCATION: \n:ORGANIZER: \n:RRULE: \n:STATUS: \n:UID: \n:URL: \n:UNTIL: \n:END:\n',
-        target = outlook_personal
+        description = 'Personal event',
+        template = template_event,
+        target = path.join(inbox_dir, 'outlook_personal.org')
+    },
+    w = {
+        description = 'Work event',
+        template = template_event,
+        target = path.join(inbox_dir, 'outlook_work.org'),
     }
 }
 

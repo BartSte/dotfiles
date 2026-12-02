@@ -4,10 +4,28 @@ vim.filetype.add({
     },
 })
 
+vim.api.nvim_create_autocmd("FileType", {
+    group = vim.api.nvim_create_augroup("JsonIndentation", { clear = true }),
+    pattern = { "json", "jsonc" },
+    callback = function()
+        vim.opt_local.expandtab = true
+        vim.opt_local.tabstop = 2
+        vim.opt_local.shiftwidth = 2
+        vim.opt_local.softtabstop = 2
+    end,
+})
+
 vim.g.mapleader = " "
 vim.g.maplocalleader = ","
 vim.opt.autoindent = true
 vim.opt.cmdheight = 0
+-- Set the global status line before Kanagawa generates its highlights.
+vim.opt.laststatus = 3
+vim.opt.winborder = "rounded"
+vim.opt.winblend = 0
+vim.opt.pumblend = 0
+vim.opt.scrolloff = 5
+vim.opt.sidescrolloff = 8
 vim.opt.colorcolumn = ""
 vim.opt.colorcolumn = "+1"
 vim.opt.conceallevel = 2
@@ -32,7 +50,7 @@ vim.opt.shiftwidth = 4
 vim.opt.shortmess:append("flmnxoOAI")
 vim.opt.showcmd = true
 vim.opt.showmode = false
-vim.opt.signcolumn = "number"
+vim.opt.signcolumn = "auto:1"
 vim.opt.smartcase = true
 vim.opt.smarttab = true
 vim.opt.softtabstop = 4

@@ -23,7 +23,7 @@ return {
         "<leader>gf",
         "<leader>gp",
         "<leader>gP",
-        "<leader>gs",
+        "<leader>gS",
         "<leader>gu",
         "<leader>gt",
         "<leader>gU",
