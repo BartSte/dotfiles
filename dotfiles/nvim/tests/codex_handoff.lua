@@ -41,7 +41,7 @@ assert(calls[#calls][2] == "select-pane" and calls[#calls][4] == "project--pr-42
 assert(vim.fn.filereadable(config_file) == 0, "The temporary paste configuration must be cleaned up")
 
 -- Existing mappings retain their current-session discovery behavior.
-local current_session_sent = false
+local current_session_sent, paste_succeeded, fail_paste = false, false, false
 vim.system = function(argv, _, callback)
     local result = { code = 0, stdout = "", stderr = "" }
     if argv[2] == "list-panes" then
@@ -50,10 +50,127 @@ vim.system = function(argv, _, callback)
     elseif argv[1] == "key2pane" then
         assert(argv[3] == "current")
         current_session_sent = true
+        if fail_paste then result.code = 1 end
     end
     callback(result)
 end
-require("helpers.codex").send("existing selection")
-assert(vim.wait(1000, function() return current_session_sent end))
+require("helpers.codex").send("existing selection", { on_success = function() paste_succeeded = true end })
+assert(vim.wait(1000, function() return current_session_sent and paste_succeeded end))
+current_session_sent, paste_succeeded, fail_paste = false, false, true
+local actual_notify = vim.notify
+local failure_reported = false
+vim.notify = function(message) failure_reported = message:find("key2pane failed", 1, true) ~= nil end
+require("helpers.codex").send("failed selection", { on_success = function() paste_succeeded = true end })
+assert(vim.wait(1000, function() return failure_reported end))
+assert(current_session_sent and not paste_succeeded, "A failed paste must not trigger the success callback")
+vim.notify = actual_notify
 vim.system, vim.fn.executable = actual_system, actual_executable
 print("PASS: worktree routing, Codex startup, literal prompt delivery, focus, cleanup, and existing mappings")
+
+local codex = require("helpers.codex")
+local snippets = {}
+local on_success
+codex.send = function(text, options)
+    table.insert(snippets, text)
+    on_success = options and options.on_success
+end
+vim.g.mapleader = " "
+dofile(root .. "/lua/after/plugin/codex.lua")
+dofile(root .. "/lua/after/plugin/highlight-yank.lua")
+vim.api.nvim_set_hl(0, "CodexSentRegion", { bg = "Blue" })
+vim.api.nvim_set_hl(0, "HighlightedyankRegion", { bg = "Green" })
+
+local namespace = vim.api.nvim_get_namespaces().SelectionFlash
+local function marks(buffer)
+    return vim.api.nvim_buf_get_extmarks(buffer or 0, namespace, 0, -1, { details = true })
+end
+
+local function expect_flash(group, expected)
+    local actual = {}
+    for _, mark in ipairs(marks()) do
+        local details = mark[4]
+        assert(details.hl_group == group)
+        actual[#actual + 1] = { mark[2], mark[3], details.end_row, details.end_col, details.hl_eol }
+    end
+    assert(vim.deep_equal(actual, expected), string.format("Expected %s, got %s", vim.inspect(expected), vim.inspect(actual)))
+end
+
+local function feed(keys)
+    vim.api.nvim_feedkeys(vim.keycode(keys), "xt", false)
+end
+
+local function expect_sent(expected)
+    assert(#snippets == 1, "Each mapping must send exactly one payload")
+    assert(snippets[1] == expected, string.format("Expected %q, got %q", expected, snippets[1]))
+    snippets = {}
+end
+
+local path = vim.fn.tempname() .. " source.lua"
+vim.api.nvim_buf_set_name(0, path)
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { "abcdef", "ghijkl", "mnopqr" })
+vim.bo.filetype = "lua"
+vim.bo.modified = false
+
+vim.api.nvim_win_set_cursor(0, { 2, 3 })
+feed("<Space>aS")
+expect_sent("Source: " .. path .. ":2\n\n```lua\nghijkl\n```\n")
+assert(#marks() == 0, "The flash must wait for a successful paste")
+on_success()
+expect_flash("CodexSentRegion", { { 1, 0, 2, 0, true } })
+
+vim.cmd("1,2CodexSend")
+expect_sent("Source: " .. path .. ":1-2\n\n```lua\nabcdef\nghijkl\n```\n")
+
+vim.api.nvim_win_set_cursor(0, { 1, 2 })
+feed("<Space>asiw")
+expect_sent("Source: " .. path .. ":1:1-1:6\n\n```lua\nabcdef\n```\n")
+on_success()
+expect_flash("CodexSentRegion", { { 0, 0, 0, 6, false } })
+
+vim.api.nvim_win_set_cursor(0, { 3, 2 })
+feed("vkh<Space>as")
+expect_sent("Source: " .. path .. ":2:2-3:3\n\n```lua\nhijkl\nmno\n```\n")
+assert(vim.fn.mode() == "n", "Visual send must reveal the flash after capturing the selection")
+on_success()
+expect_flash("CodexSentRegion", { { 1, 1, 2, 3, false } })
+
+vim.api.nvim_win_set_cursor(0, { 1, 1 })
+feed("<C-v>jl<Space>as<Esc>")
+expect_sent("Source: " .. path .. ":1-2\n\n```lua\nbc\nhi\n```\n")
+on_success()
+expect_flash("CodexSentRegion", { { 0, 1, 0, 3, false }, { 1, 1, 1, 3, false } })
+
+vim.bo.modified = true
+vim.o.selection = "exclusive"
+vim.api.nvim_win_set_cursor(0, { 1, 1 })
+feed("vll<Space>as<Esc>")
+expect_sent("Source: " .. path .. ":1:2-1:3 (unsaved edits)\n\n```lua\nbc\n```\n")
+on_success()
+expect_flash("CodexSentRegion", { { 0, 1, 0, 3, false } })
+
+vim.api.nvim_win_set_cursor(0, { 3, 0 })
+feed("yy")
+expect_flash("HighlightedyankRegion", { { 2, 0, 3, 0, true } })
+assert(vim.wait(600, function() return #marks() == 0 end), "The yank flash must expire")
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+feed("yiw")
+expect_flash("HighlightedyankRegion", { { 0, 0, 0, 6, false } })
+assert(vim.wait(600, function() return #marks() == 0 end))
+
+feed("<Space>aS")
+expect_sent("Source: " .. path .. ":1 (unsaved edits)\n\n```lua\nabcdef\n```\n")
+vim.api.nvim_buf_set_lines(0, 0, 1, false, { "edited after send" })
+on_success()
+assert(#marks() == 0, "A buffer edit after sending must not flash a stale range")
+
+feed("<Space>af")
+expect_sent(path)
+assert(on_success == nil, "Sending a path has no text to flash")
+vim.cmd("CodexSend")
+expect_sent(path)
+
+vim.cmd("enew!")
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { "scratch" })
+feed("<Space>aS")
+expect_sent("Source: [unnamed buffer]:1 (unsaved edits)\n\n```\nscratch\n```\n")
+print("PASS: source headers, selection boundaries, unsaved edits, plain paths, Codex and yank flashes")

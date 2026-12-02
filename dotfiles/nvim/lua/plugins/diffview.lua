@@ -48,11 +48,34 @@ return {
         end
 
         return {
+            enhanced_diff_hl = true,
             view = {
                 default = {
                     layout = "diff2_horizontal",
                     focus_diff = true,
                 },
+            },
+            hooks = {
+                diff_buf_win_enter = function(_, winid, context)
+                    if not context.layout_name:match("^diff2_") then
+                        return
+                    end
+
+                    vim.api.nvim_win_call(winid, function()
+                        if context.symbol == "a" then
+                            vim.opt_local.winhighlight:append({
+                                DiffChange = "DiffviewDiffAddAsDelete",
+                                DiffText = "DiffviewRemovedText",
+                                DiffTextAdd = "DiffviewRemovedText",
+                            })
+                        else
+                            vim.opt_local.winhighlight:append({
+                                DiffChange = "DiffviewDiffAdd",
+                                DiffText = "DiffTextAdd",
+                            })
+                        end
+                    end)
+                end,
             },
             file_panel = {
                 listing_style = "list",

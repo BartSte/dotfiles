@@ -22,17 +22,6 @@ m.nnoremap("l", lsp_restart)
 m.nnoremap("L", ":e <CR>")
 m.nnoremap("k", lsp_virtualtext.toggle)
 
--- Use <BS> for moving up
-m.nnoremap("<BS>", "k")
-m.onoremap("<BS>", "k")
-m.vnoremap("<BS>", "k")
-
--- Register shortcuts
-m.nnoremap('+', '"+')
-m.vnoremap('+', '"+')
-m.nnoremap("_", '"_')
-m.vnoremap("_", '"_')
-
 --------------------------------------------------------------------------------
 -- Control key
 -- The control key should be used for mapping native vim commands. In general,

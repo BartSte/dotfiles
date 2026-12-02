@@ -198,70 +198,79 @@ local function filter_for(group, login)
 end
 
 local function fetch_combined(callback, on_error)
-    -- Batch the sources in one request. Only unfinished sources need
-    -- another request when there are more than 50 results.
     local sources = { "review", "authored", "team", "reviewed" }
     local coverage = {}
-    local results, seen, after, complete = {}, {}, {}, {}
-    for _, source in ipairs(sources) do
-        results[source], seen[source] = {}, {}
-    end
-    local function batch()
-        local definitions, fields, variables = {}, {}, {}
+    local results = {}
+    local remaining = #sources
+    local failed = false
+    local query = [[
+        query($search: String!, $first: Int!, $after: String) {
+            viewer { login }
+            matches: search(query: $search, type: ISSUE, first: $first, after: $after) {
+    ]] .. search_fields .. "} }"
+
+    local function finish_source(login)
+        remaining = remaining - 1
+        if remaining > 0 then return end
+        local combined, by_url = {}, {}
         for _, source in ipairs(sources) do
-            if not complete[source] then
-                definitions[#definitions + 1] = "$" .. source .. "Search: String!, $" .. source .. "After: String"
-                fields[#fields + 1] = source .. ": search(query: $" .. source
-                    .. "Search, type: ISSUE, first: 50, after: $" .. source .. "After) {" .. search_fields .. "}"
-                variables[source .. "Search"] = "is:pr is:open " .. filter_for(source, "@me") .. " sort:updated-desc"
-                variables[source .. "After"] = after[source] or vim.NIL
+            for _, pr in ipairs(results[source]) do
+                local item = by_url[pr.url]
+                if not item then
+                    item = pr
+                    item.inbox_categories = {}
+                    by_url[pr.url] = item
+                    combined[#combined + 1] = item
+                end
+                local category = source == "authored" and state.classify(pr)
+                    or source == "reviewed" and "followup" or source
+                item.inbox_categories[#item.inbox_categories + 1] = category
             end
         end
-        local query = "query(" .. table.concat(definitions, ", ") .. ") { viewer { login } "
-            .. table.concat(fields, "\n") .. "}"
-        graphql(query, variables, function(data)
-            local more = false
-            for _, source in ipairs(sources) do
-                if not complete[source] then
-                    local connection = data[source]
-                    for _, pr in ipairs(connection.nodes) do
-                        if pr ~= vim.NIL and pr.url and pr.state == "OPEN" and not seen[source][pr.url] then
-                            seen[source][pr.url] = true
-                            results[source][#results[source] + 1] = pr
-                        end
-                    end
-                    complete[source] = not connection.pageInfo.hasNextPage or #results[source] >= 1000
-                    coverage[source] = { count = connection.issueCount, complete = connection.issueCount <= 1000 }
-                    after[source] = connection.pageInfo.endCursor
-                    if complete[source] and connection.issueCount > 1000 then
-                        notify("GitHub search limits " .. source .. " to 1,000 PRs. Results are incomplete.", vim.log.levels.WARN)
-                    end
-                    more = more or not complete[source]
-                end
-            end
-            if more then
-                batch()
-                return
-            end
-            local combined, by_url = {}, {}
-            for _, source in ipairs(sources) do
-                for _, pr in ipairs(results[source]) do
-                    local item = by_url[pr.url]
-                    if not item then
-                        item = pr
-                        item.inbox_categories = {}
-                        by_url[pr.url] = item
-                        combined[#combined + 1] = item
-                    end
-                    local category = source == "authored" and state.classify(pr)
-                        or source == "reviewed" and "followup" or source
-                    item.inbox_categories[#item.inbox_categories + 1] = category
-                end
-            end
-            callback(combined, data.viewer.login, coverage)
-        end, on_error)
+        callback(combined, login, coverage)
     end
-    batch()
+
+    local function fetch_source(source)
+        local items, seen = {}, {}
+        results[source] = items
+        local search = "is:pr is:open " .. filter_for(source, "@me") .. " sort:updated-desc"
+        local function page(after, size, fetched)
+            local variables = { search = search, first = math.min(size, 1000 - fetched), after = after }
+            graphql(query, variables, function(data)
+                if failed then return end
+                local connection = data.matches
+                for _, pr in ipairs(connection.nodes) do
+                    if pr ~= vim.NIL and pr.url and pr.state == "OPEN" and not seen[pr.url] then
+                        seen[pr.url] = true
+                        items[#items + 1] = pr
+                    end
+                end
+                fetched = fetched + #connection.nodes
+                coverage[source] = { count = connection.issueCount, complete = connection.issueCount <= 1000 }
+                if connection.pageInfo.hasNextPage and fetched < 1000 then
+                    page(connection.pageInfo.endCursor, size, fetched)
+                    return
+                end
+                if connection.issueCount > 1000 then
+                    notify("GitHub search limits " .. source .. " to 1,000 PRs. Results are incomplete.", vim.log.levels.WARN)
+                end
+                finish_source(data.viewer.login)
+            end, function(message)
+                if failed then return end
+                if variables.first > 1 and message:find("HTTP 502", 1, true) then
+                    page(after, math.floor(variables.first / 2), fetched)
+                    return
+                end
+                failed = true
+                on_error(string.format("GitHub PR search (%s): %s", source, message))
+            end)
+        end
+        -- Reviewed PRs can take longer to load because each PR includes its review history.
+        page(vim.NIL, source == "reviewed" and 5 or 50, 0)
+    end
+    for _, source in ipairs(sources) do
+        fetch_source(source)
+    end
 end
 
 local function load_snapshot(callback, quiet, on_error)

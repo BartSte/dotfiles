@@ -18,17 +18,28 @@ local function connection(nodes, next_page, count)
     return { nodes = nodes, pageInfo = { hasNextPage = next_page or false, endCursor = "cursor" },
         issueCount = count or #nodes }
 end
+local function respond(index, nodes, next_page)
+    responses[index]({ code = 0, stdout = vim.json.encode({
+        data = { viewer = { login = "bart" }, matches = connection(nodes, next_page) },
+    }) })
+end
 local inbox = require("helpers.pr_inbox")
 local result, failure
 inbox.collect(function(value) result = value end, function(message) failure = message end)
-assert(requests[1].variables.reviewedSearch:find("reviewed%-by:@me"))
-assert(requests[1].variables.reviewSearch:find("%-author:@me"))
-responses[1]({ code = 0, stdout = vim.json.encode({ data = { viewer = { login = "bart" },
-    review = connection({ item(1) }, true), authored = connection({ item(2, "bart") }),
-    team = connection({ item(1) }), reviewed = connection({ item(3) }) } }) })
-assert(vim.wait(100, function() return #requests == 2 end), "Unfinished sources must paginate")
-assert(requests[2].variables.reviewAfter == "cursor" and requests[2].variables.teamSearch == nil)
-responses[2]({ code = 0, stdout = vim.json.encode({ data = { viewer = { login = "bart" }, review = connection({ item(4) }) } }) })
+assert(#requests == 4, "Each source needs its own request")
+assert(requests[4].variables.search:find("reviewed%-by:@me"))
+assert(requests[1].variables.search:find("%-author:@me"))
+respond(1, { item(1) }, true)
+respond(2, { item(2, "bart") })
+respond(3, { item(1) })
+respond(4, { item(3) })
+assert(vim.wait(100, function() return #requests == 5 end), "Unfinished sources must paginate")
+assert(requests[5].variables.after == "cursor" and requests[5].variables.search == requests[1].variables.search)
+responses[5]({ code = 1, stderr = "gh: HTTP 502" })
+assert(vim.wait(100, function() return #requests == 6 end), "HTTP 502 must retry the failed search")
+assert(requests[6].variables.after == "cursor" and requests[6].variables.search == requests[5].variables.search)
+assert(requests[6].variables.first < requests[5].variables.first, "Retry must reduce the page size")
+respond(6, { item(4) })
 assert(vim.wait(100, function() return result ~= nil end))
 assert(result.login == "bart" and #result.prs == 4, "Sources must deduplicate canonical PR URLs")
 assert(failure == nil, "Successful discovery must not call the error handler")
@@ -37,15 +48,15 @@ assert(vim.tbl_contains(result.prs[1].inbox_categories, "review") and vim.tbl_co
 inbox.collect(function() error("An account change must not publish the old account's results") end,
     function(message) failure = message end)
 account = "other-account"
-responses[3]({ code = 0, stdout = vim.json.encode({ data = { viewer = { login = "bart" },
-    review = connection({}), authored = connection({}), team = connection({}), reviewed = connection({}) } }) })
+for index = 7, 10 do respond(index, {}) end
 assert(vim.wait(100, function() return failure ~= nil end), "Account changes must release waiting callers")
 assert(failure:find("context changed", 1, true))
 failure = nil
 inbox.collect(function() error("Failed discovery must not publish an empty queue") end,
     function(message) failure = message end)
-responses[4]({ code = 1, stderr = "Synthetic network failure" })
+responses[11]({ code = 1, stderr = "Synthetic network failure" })
+for index = 12, 14 do respond(index, {}) end
 assert(vim.wait(100, function() return failure ~= nil end))
-assert(failure == "Synthetic network failure")
+assert(failure == "GitHub PR search (review): Synthetic network failure")
 vim.system = actual_system
 print("PASS: read-only discovery, pagination, deduplication, follow-up coverage, and account changes")

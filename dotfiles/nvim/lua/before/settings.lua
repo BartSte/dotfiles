@@ -4,6 +4,17 @@ vim.filetype.add({
     },
 })
 
+vim.api.nvim_create_autocmd("FileType", {
+    group = vim.api.nvim_create_augroup("JsonIndentation", { clear = true }),
+    pattern = { "json", "jsonc" },
+    callback = function()
+        vim.opt_local.expandtab = true
+        vim.opt_local.tabstop = 2
+        vim.opt_local.shiftwidth = 2
+        vim.opt_local.softtabstop = 2
+    end,
+})
+
 vim.g.mapleader = " "
 vim.g.maplocalleader = ","
 vim.opt.autoindent = true
@@ -39,7 +50,7 @@ vim.opt.shiftwidth = 4
 vim.opt.shortmess:append("flmnxoOAI")
 vim.opt.showcmd = true
 vim.opt.showmode = false
-vim.opt.signcolumn = "number"
+vim.opt.signcolumn = "auto:1"
 vim.opt.smartcase = true
 vim.opt.smarttab = true
 vim.opt.softtabstop = 4

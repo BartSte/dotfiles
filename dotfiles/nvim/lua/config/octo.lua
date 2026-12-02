@@ -391,6 +391,14 @@ require "octo".setup {
     },
 }
 
+local constants = require("octo.constants")
+local left = constants.OCTO_REVIEW_LEFT_HIGHLIGHT_NS
+local right = constants.OCTO_REVIEW_RIGHT_HIGHLIGHT_NS
+vim.api.nvim_set_hl(left, "DiffAdd", { link = "OctoReviewDiffDelete" })
+vim.api.nvim_set_hl(left, "DiffDelete", { link = "DiffFiller" })
+vim.api.nvim_set_hl(right, "DiffDelete", { link = "DiffFiller" })
+vim.api.nvim_set_hl(right, "DiffTextAdd", { link = "OctoReviewDiffAddText" })
+
 mapper.nnoremap("<localleader>vb", "<cmd>Octo review browse<CR>")
 mapper.nnoremap("<localleader>po", require("helpers.octo").open_pr_project,
     { desc = "open PR worktree in tmux" })

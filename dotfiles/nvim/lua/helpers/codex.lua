@@ -1,4 +1,5 @@
 local M = {}
+local flash = require("helpers.selection_flash")
 
 local FIELD_SEPARATOR = string.char(31)
 local PANE_FORMAT = table.concat({
@@ -73,7 +74,7 @@ end
 
 local function send_to_pane(payload, pane, options)
     local config
-    if options and options.directory then
+    if options.directory then
         -- Keep this handoff literal even if the pane exits to a shell before delivery.
         config = vim.fn.tempname()
         vim.fn.writefile({ vim.json.encode({ reset = false, actions = { { regex = "^codex$", paste = "{0}" } } }) }, config)
@@ -94,7 +95,10 @@ local function send_to_pane(payload, pane, options)
         if config then vim.fn.delete(config) end
         if result.code ~= 0 then
             notify(process_error("key2pane failed", result), vim.log.levels.ERROR)
-        elseif options and options.focus then
+            return
+        end
+        if options.on_success then options.on_success() end
+        if options.focus then
             run({ "tmux", "select-window", "-t", pane.session .. ":" .. pane.window }, function(window_result)
                 if window_result.code ~= 0 then
                     notify(process_error("Cannot focus Codex window", window_result), vim.log.levels.ERROR)
@@ -111,14 +115,14 @@ local function send_to_pane(payload, pane, options)
     if not started and config then vim.fn.delete(config) end
 end
 
-local function select_pane(payload, panes)
+local function select_pane(payload, panes, options)
     if #panes == 0 then
         notify("No Codex pane exists in the current tmux session.", vim.log.levels.WARN)
         return
     end
 
     if #panes == 1 then
-        send_to_pane(payload, panes[1])
+        send_to_pane(payload, panes[1], options)
         return
     end
 
@@ -134,13 +138,13 @@ local function select_pane(payload, panes)
             notify("Codex pane selection canceled.", vim.log.levels.INFO)
             return
         end
-        send_to_pane(payload, pane)
+        send_to_pane(payload, pane, options)
     end)
 end
 
 ---Send text to a Codex pane, optionally in a specific worktree's session.
 ---@param payload string The text to send.
----@param options? table Worktree directory, focus flag, and startup wait_ms.
+---@param options? table Worktree directory, focus flag, startup wait_ms, and on_success callback.
 M.send = function(payload, options)
     options = options or {}
     if vim.fn.executable("tmux") ~= 1 then
@@ -178,7 +182,7 @@ M.send = function(payload, options)
             end
             local panes = parse_panes(result.stdout or "")
             if not directory then
-                select_pane(payload, panes)
+                select_pane(payload, panes, options)
                 return
             end
             panes = vim.tbl_filter(function(pane)
@@ -224,35 +228,58 @@ M.send_path = function()
     M.send(vim.fs.normalize(vim.fn.fnamemodify(name, ":p")))
 end
 
+local function send_snippet(lines, region, selection_type)
+    local buffer = vim.api.nvim_get_current_buf()
+    local changedtick = vim.api.nvim_buf_get_changedtick(buffer)
+    local first_pos, last_pos = region[1][1], region[#region][2]
+    local name = vim.api.nvim_buf_get_name(buffer)
+    if name == "" then
+        name = "[unnamed buffer]"
+    end
+
+    local first, last = tostring(first_pos[2]), tostring(last_pos[2])
+    if selection_type == "v" then
+        first = first .. ":" .. math.max(1, first_pos[3])
+        last = last .. ":" .. math.max(1, last_pos[3])
+    end
+    local location = first == last and first or first .. "-" .. last
+    local unsaved = vim.bo.modified and " (unsaved edits)" or ""
+    local payload = string.format("Source: %s:%s%s\n\n%s\n", name, location, unsaved, M.fenced(lines, vim.bo.filetype))
+    M.send(payload, { on_success = function()
+        if vim.api.nvim_buf_is_loaded(buffer) and vim.api.nvim_buf_get_changedtick(buffer) == changedtick then
+            flash.show(buffer, region, selection_type, "codex")
+        end
+    end })
+end
+
+local function send_region(start_pos, end_pos, selection_type)
+    local region = vim.fn.getregionpos(start_pos, end_pos, { type = selection_type, eol = true })
+    if #region == 0 then
+        return
+    end
+
+    local lines = vim.fn.getregion(start_pos, end_pos, { type = selection_type })
+    send_snippet(lines, region, selection_type)
+end
+
 ---Send complete lines from the current buffer.
 ---@param first_line integer The first one-based line number.
 ---@param last_line integer The last one-based line number.
 M.send_lines = function(first_line, last_line)
-    local lines = vim.api.nvim_buf_get_lines(0, first_line - 1, last_line, false)
-    local fenced = M.fenced(lines, vim.bo.filetype)
-    M.send(fenced .. "\n")
+    send_region({ 0, first_line, 1, 0 }, { 0, last_line, 1, 0 }, "V")
 end
 
 ---Send the range selected by an operator motion.
 ---@param motion_type string The operator selection type: char, line, or block.
 M.send_operator = function(motion_type)
     local region_types = { char = "v", line = "V", block = "\022" }
-    local lines = vim.fn.getregion(
-        vim.fn.getpos("'["),
-        vim.fn.getpos("']"),
-        { type = region_types[motion_type] }
-    )
-    M.send(M.fenced(lines, vim.bo.filetype) .. "\n")
+    send_region(vim.fn.getpos("'["), vim.fn.getpos("']"), region_types[motion_type])
 end
 
 ---Send the exact active visual selection.
 M.send_visual = function()
-    local lines = vim.fn.getregion(
-        vim.fn.getpos("v"),
-        vim.fn.getpos("."),
-        { type = vim.fn.mode() }
-    )
-    M.send(M.fenced(lines, vim.bo.filetype) .. "\n")
+    send_region(vim.fn.getpos("v"), vim.fn.getpos("."), vim.fn.mode())
+    vim.cmd.normal({ args = { vim.keycode("<Esc>") }, bang = true })
 end
 
 return M

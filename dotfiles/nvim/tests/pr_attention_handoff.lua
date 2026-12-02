@@ -22,7 +22,7 @@ local ok, err = xpcall(function()
     -- An interactive stand-in records its literal argument and stays alive in tmux.
     local fixture = temporary .. "/fixture.lua"
     vim.fn.writefile({
-        'vim.fn.writefile({ vim.json.encode({ directory = vim.fn.getcwd(), prompt = arg[2] }) }, arg[1])',
+        'vim.fn.writefile({ vim.json.encode({ directory = vim.fn.getcwd(), prompt = arg[2], tmux = vim.env.TMUX, pane = vim.env.TMUX_PANE }) }, arg[1])',
         'vim.wait(60000, function() return false end)',
     }, fixture)
     local pr = { url = "https://github.com/example/project/pull/42", number = 42, title = "Example",
@@ -49,10 +49,16 @@ local ok, err = xpcall(function()
                 end
                 local index = assert(vim.fn.index(command, "codex") + 1)
                 assert(index > 0 and command[index + 1] == "--cd" and command[index + 2] == directory)
-                local prompt = command[index + 3]
-                assert(#command == index + 3, "Codex must receive one literal prompt argument")
+                local notify, prompt_index = nil, index + 3
+                if command[prompt_index] == "-c" then
+                    local config = assert(command[prompt_index + 1]:match("^notify=(.+)$"))
+                    notify = vim.json.decode(config)
+                    prompt_index = prompt_index + 2
+                end
+                local prompt = command[prompt_index]
+                assert(#command == prompt_index, "Codex must receive one literal prompt argument")
                 local output = temporary .. "/session-" .. (#sessions + 1) .. ".json"
-                sessions[#sessions + 1] = { prompt = prompt, output = output }
+                sessions[#sessions + 1] = { prompt = prompt, output = output, notify = notify }
                 command = vim.list_slice(command, 1, index - 1)
                 vim.list_extend(command, { "nvim", "--headless", "-u", "NONE", "-l", fixture, output, prompt })
             end
@@ -99,9 +105,10 @@ local ok, err = xpcall(function()
             "tmux must preserve the worktree and prompt literally, including $pr-post")
         assert(vim.api.nvim_get_current_buf() == buffer and #vim.api.nvim_list_tabpages() == tabs,
             "Codex must leave Neovim on the queue without opening terminal buffers or tabs")
+        return captured
     end
     local function close_codex()
-        run_tmux("kill-window", "-t", "queue:codex-example-project-42")
+        run_tmux("kill-window", "-t", "queue:")
     end
     for _, key in ipairs({ "c", "C", "m", "M" }) do assert(not mapping(key), "Old Codex action remains: " .. key) end
     select_pr()
@@ -111,10 +118,24 @@ local ok, err = xpcall(function()
     vim.env.TMUX = "isolated-test-server"
     action("R")
     action("R")
-    wait_for_session(1)
+    local captured = wait_for_session(1)
+    local function review_window_name()
+        return run_tmux("display-message", "-p", "-t", captured.pane, "#{window_name}")
+    end
+    local function notify_review(payload)
+        local arguments = vim.list_extend(vim.deepcopy(assert(sessions[1].notify)), { payload })
+        local env = { TMUX = captured.tmux, TMUX_PANE = captured.pane }
+        local result = actual_system(arguments, { text = true, env = env }):wait()
+        assert(result.code == 0, result.stderr)
+    end
+    assert(vim.tbl_contains(notices, "example/project#42 review started."))
+    assert(review_window_name() == "codex-example-project-42 [reviewing]")
     local prompt = sessions[1].prompt
     for _, text in ipairs({ pr.url, pr.headRefOid, "$pr-post", "/review", "every pending comment", "Critically review my pending comments",
-        "Do not edit or delete them without my approval", "before approval", "do not submit that review", "_Codex (AI) for Bart._" }) do
+        "By pressing R, I authorize you", "Skip its draft approval step", "Write without waiting for confirmation",
+        "Preserve existing pending comments", "Keep pending as the only review mode", "Never submit the review",
+        "Anchor each finding inline on a valid line in the current PR diff", "preserve its existing text",
+        "review remains PENDING", "_Codex (AI) for Bart._" }) do
         assert(prompt:find(text, 1, true), "Missing review requirement: " .. text)
     end
     local first_calls = #calls
@@ -122,8 +143,16 @@ local ok, err = xpcall(function()
     action("R")
     assert(vim.wait(1000, function() return #calls == first_calls + 3 end))
     vim.wait(50)
-    assert(#sessions == 1 and run_tmux("display-message", "-p", "-t", "queue:", "#{window_name}") == "codex-example-project-42",
+    assert(#sessions == 1 and run_tmux("display-message", "-p", "-t", "queue:", "#{pane_id}") == captured.pane,
         "Repeated actions must return to the existing Codex window")
+    notify_review("")
+    notify_review("invalid JSON")
+    notify_review(vim.json.encode({ type = "agent-turn-complete", ["input-messages"] = { "Unrelated turn" } }))
+    assert(review_window_name() == "codex-example-project-42 [reviewing]")
+    local completion = vim.json.encode({ type = "agent-turn-complete", ["input-messages"] = { prompt } })
+    notify_review(completion)
+    notify_review(completion)
+    assert(review_window_name() == "codex-example-project-42 [done]")
 
     -- Session lookup must survive a fresh module instance, including a stale queue head.
     vim.api.nvim_buf_delete(buffer, { force = true })
@@ -179,6 +208,7 @@ local ok, err = xpcall(function()
     calls, mergeable = {}, "CONFLICTING"
     action("F")
     wait_for_session(2)
+    assert(sessions[2].notify == nil, "Conflict resolution must not enable review notifications")
     prompt = sessions[2].prompt
     for _, text in ipairs({ pr.url, pr.headRefOid, "rebasing", "commit all intended", "no unfinished Git operation",
         "including forks", "ask me in this interactive session", "git status is clean", "Run the relevant tests",

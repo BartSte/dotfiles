@@ -60,7 +60,7 @@ local function label(pr)
 end
 
 local function selected()
-    if loading then
+    if loading and not snapshot then
         feedback("The queue is still loading. Wait for the refresh to finish.")
         return nil
     end
@@ -72,6 +72,14 @@ end
 local function pad(text, width, align_right)
     local spaces = string.rep(" ", math.max(0, width - vim.fn.strdisplaywidth(text)))
     return align_right and spaces .. text or text .. spaces
+end
+
+local function pr_activity(updated_at)
+    if type(updated_at) == "string" then
+        local date, time = updated_at:match("^(%d%d%d%d%-%d%d%-%d%d)T(%d%d:%d%d:%d%d)%.?%d*Z$")
+        if date then return date, "Last activity " .. date .. " " .. time .. " UTC" end
+    end
+    return "—", "Last activity unavailable"
 end
 
 local function scratch(title, lines, filetype)
@@ -103,7 +111,7 @@ local function show_details()
     end
 end
 
-local function pr_context(pr, login, indent, width)
+local function pr_context(pr, login, indent, width, activity)
     local parts = { { indent, "PrAttentionMuted" } }
     local lines, used = {}, vim.fn.strdisplaywidth(indent)
     local function append(text, group)
@@ -133,6 +141,7 @@ local function pr_context(pr, login, indent, width)
         CHANGES_REQUESTED = { " changes requested", "DiagnosticWarn" }, REVIEW_REQUIRED = { " review required", "DiagnosticWarn" } }
     local review = review_labels[pr.reviewDecision]
     if review then append(review[1], review[2]) end
+    append(activity)
     lines[#lines + 1] = parts
     return lines
 end
@@ -225,13 +234,16 @@ local function render()
             end
             for _, item in ipairs(bucket) do
                 local pr = item.pr
+                local activity_date, activity = pr_activity(pr.updatedAt)
                 local indent = margin .. string.rep(" ", 4)
                 local title = (pr.title or ""):gsub("%c", " ")
                 local details = { { margin }, { pad(status_icons[item.status] or "?", 2), "PrAttentionStatus" .. item.status:gsub("%W", "") },
                     { "  " }, { pad(item.label, pr_width), "PrAttentionRepo" }, { "  " },
+                    { pad(activity_date, 10), "PrAttentionMuted" }, { "  " },
                     { pad(item.added, added_width, true), "PrAttentionAdded" }, { " " },
                     { pad(item.removed, removed_width, true), "PrAttentionRemoved" } }
-                local title_space = width - (#margin + 4 + pr_width + 2 + added_width + 1 + removed_width + 2) - 1
+                local title_space = width - 3
+                for _, part in ipairs(details) do title_space = title_space - vim.fn.strdisplaywidth(part[1]) end
                 if title_space >= 18 then
                     if vim.fn.strdisplaywidth(title) > title_space then
                         local length = vim.fn.strchars(title)
@@ -251,7 +263,8 @@ local function render()
                 local parts = { { indent }, { item.status, "PrAttentionStatus" .. item.status:gsub("%W", "") },
                     { "  ·  " .. reason, "PrAttentionMuted" } }
                 detail_rows[#lines] = { pr = pr, parts = parts,
-                    context = pr_context(pr, snapshot.login, indent, width), blocker = reason:lower():find("fail", 1, true) }
+                    context = pr_context(pr, snapshot.login, indent, width, activity),
+                    blocker = reason:lower():find("fail", 1, true) }
             end
         end
         add("")
@@ -315,7 +328,7 @@ local function show_keys()
         "    Previously reviewed", "    Merge candidate", "    Draft", "",
         "Open", "  o  Open in Octo", "  b  Open in the browser",
         "  D  Changes since the last assessment", "  w  Open the worktree",
-        "", "Codex (interactive)", "  R  Review the PR and your pending comments; approve before posting",
+        "", "Codex", "  R  Review the PR and add findings to a pending review automatically",
         "  F  Rebase and resolve your PR conflicts; commit everything and stop before pushing",
         "", "Queue", "  d  Mark this snapshot checked", "  s  Defer until tomorrow", "  u  Undo the local checkpoint",
         "  a  Show or hide quiet PRs", "  r  Refresh", "  q  Close", "", "Press q to return.",
@@ -479,17 +492,20 @@ local function codex_prompt(pr, conflicts)
         })
     else
         vim.list_extend(prompt, {
-            "Use $pr-post to perform a code review of this PR and prepare the exact review draft for my approval.",
-            "Run /review for the current PR head, unless current-head findings already exist and remain valid.",
+            "By pressing R, I authorize you to add your actionable findings to my pending GitHub review for this PR.",
+            "Use $pr-post for the review and GitHub write procedure. Skip its draft approval step for this task.",
+            "Reuse valid current-head /review findings or run /review. If /review is unavailable, review the current diff directly.",
             "Fetch my pending review body and every pending comment, including their IDs and diff targets.",
             "Critically review my pending comments against the current code as well as your own findings.",
-            "Explain which of my comments are valid, stale, duplicate, or need changes, and propose exact edits where necessary.",
-            "Preserve existing pending comments. Do not edit or delete them without my approval of those exact actions.",
-            "Show the complete proposed review, including all existing pending comments that submission will publish.",
-            "Let me select findings, request edits, and approve whether to submit or keep the review pending.",
-            "Do not edit code or write to GitHub before approval. Do not submit a review or approve the PR automatically.",
-            "If pending comments cannot be retrieved completely, explain the limit and do not submit that review.",
-            "Include this final line in each new or edited external comment and review summary: _Codex (AI) for Bart._",
+            "Preserve existing pending comments and report any that need attention.",
+            "Use Keep pending as the only review mode for this task. Never submit the review.",
+            "Anchor each finding inline on a valid line in the current PR diff. Omit duplicate or resolved findings.",
+            "If a finding has no valid diff anchor, use the pending review body only if you can preserve its existing text.",
+            "Include this final line in each new comment and any text you add to the review body: _Codex (AI) for Bart._",
+            "Before writing, revalidate the PR head, diff anchors, duplicates, and ownership of the pending review.",
+            "Add actionable findings to my existing pending review or create one if needed. Write without waiting for confirmation.",
+            "If no actionable findings remain, do not create an empty review.",
+            "Verify that the review remains PENDING. Report the review ID or link, comments added, and any findings you could not add.",
         })
     end
     return table.concat(prompt, "\n")
@@ -548,9 +564,18 @@ local function start_codex(conflicts)
         end
         open_worktree(pr, function(path)
             local name = "codex-" .. pr.repository.nameWithOwner:gsub("/", "-") .. "-" .. pr.number
+            local window_name = conflicts and name or name .. " [reviewing]"
             -- Multiple command arguments make tmux execute Codex directly, without shell interpolation.
-            tmux({ "new-window", "-d", "-P", "-F", "#{window_id}\t#{pane_id}", "-t", session .. ":",
-                "-n", name, "-c", path, "codex", "--cd", path, codex_prompt(pr, conflicts) }, function(created)
+            local arguments = { "new-window", "-d", "-P", "-F", "#{window_id}\t#{pane_id}", "-t", session .. ":",
+                "-n", window_name, "-c", path, "codex", "--cd", path }
+            if not conflicts then
+                local notifier = vim.fn.expand("~/dotfiles-linux/bin/tmux-pr-review-notify")
+                local prompt_prefix = "PR: " .. pr.url .. "\nExpected PR head: " .. pr.headRefOid
+                local command = { notifier, name, label(pr), prompt_prefix }
+                vim.list_extend(arguments, { "-c", "notify=" .. vim.json.encode(command) })
+            end
+            arguments[#arguments + 1] = codex_prompt(pr, conflicts)
+            tmux(arguments, function(created)
                 local window, pane = created:match("^(%S+)\t(%S+)")
                 if not pane then
                     opening = false
@@ -558,6 +583,7 @@ local function start_codex(conflicts)
                     return
                 end
                 tmux({ "set-option", "-p", "-t", pane, "@pr_attention_url", pr.url }, function()
+                    if not conflicts then notify(label(pr) .. " review started.") end
                     focus_codex(window, pane)
                 end)
             end)

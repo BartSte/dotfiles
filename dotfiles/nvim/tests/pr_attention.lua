@@ -102,12 +102,18 @@ assert(content():find("0 to inspect", 1, true), "Checking a snapshot completes i
 action("a")
 assert(content():find("", 1, true), "Checked items remain inspectable with their status icon")
 assert(notifications[#notifications].message == "Showing all PRs.", "The filter key must acknowledge the new state")
-board.refresh()
+vim.cmd("enew")
+board.open()
+assert(notifications[#notifications].message == "Refreshing PR queue...", "Returning must start a refresh")
 assert(not content():find("refreshing", 1, true), "Refresh progress must not alter the board")
 local previous_content = content()
-action("d")
-assert(content() == previous_content and notifications[#notifications].message:find("still loading", 1, true),
-    "PR actions during refresh must explain why they cannot run")
+local opened
+package.loaded["octo.utils"] = { get_pull_request = function(number, repository)
+    opened = repository .. "#" .. number
+end }
+assert(vim.fn.search("project#42", "cw") > 0, "The previous PR row must be visible on return")
+action("o")
+assert(opened == "example/project#42", "The displayed PR must open while the refresh is pending")
 on_error("Synthetic network failure")
 assert(content() == previous_content, "A failed refresh must preserve the previous board")
 local failed_notice = notifications[#notifications]
@@ -145,6 +151,7 @@ vim.notify = actual_notify
 vim.api.nvim_set_current_buf(buffer)
 local second = pr()
 second.url, second.number, second.reviews = "https://github.com/example/project/pull/43", 43, { nodes = {} }
+second.updatedAt = vim.NIL
 item.baseRefName, item.reviewDecision = "develop", "APPROVED"
 item.commits = { nodes = { { commit = { statusCheckRollup = { state = "SUCCESS" } } } } }
 second.commits = { nodes = { { commit = { statusCheckRollup = vim.NIL } } } }
@@ -155,10 +162,17 @@ local function details()
         0, -1, { details = true })
 end
 local positions = {}
-for line, value in ipairs(vim.api.nvim_buf_get_lines(buffer, 0, -1, false)) do
-    if value:find("project#42", 1, true) then positions[1] = line end
-    if value:find("project#43", 1, true) then positions[2] = line end
+local board_lines = vim.api.nvim_buf_get_lines(buffer, 0, -1, false)
+for line, value in ipairs(board_lines) do
+    if value:find("project#42", 1, true) then
+        positions[1] = line
+        assert(value:find("2026-11-06", 1, true), "The PR row must show the GitHub activity date")
+    elseif value:find("project#43", 1, true) then
+        positions[2] = line
+        assert(value:find("—", 1, true), "A missing activity date must show a placeholder")
+    end
 end
+assert(#positions == 2, "Both PR rows must be visible")
 local stable_content = content()
 vim.api.nvim_win_set_cursor(0, { 1, 0 })
 vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buffer })
@@ -167,7 +181,9 @@ for _, line in ipairs(positions) do
     vim.api.nvim_win_set_cursor(0, { line, 0 })
     vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buffer })
     local marks = details()
-    assert(#marks == 1 and marks[1][2] == line - 1, "Only the selected PR must show ordinary details")
+    local wrapped_title = (board_lines[line + 1] or ""):match("^%s+Example$")
+    local detail_row = wrapped_title and line or line - 1
+    assert(#marks == 1 and marks[1][2] == detail_row, "Only the selected PR must show ordinary details")
     assert(content() == stable_content and vim.api.nvim_win_get_cursor(0)[1] == line,
         "Selection details must preserve buffer rows and cursor position")
     local text = vim.inspect(marks[1][4].virt_lines)
@@ -175,9 +191,12 @@ for _, line in ipairs(positions) do
         assert(text:find("@colleague", 1, true) and text:find("develop", 1, true)
             and text:find("CI passed", 1, true) and text:find("approved", 1, true),
             "Selected details must show the author, base branch, CI result, and review state")
+        assert(text:find("Last activity 2026-11-06 10:00:00 UTC", 1, true),
+            "Selected details must show the full GitHub activity timestamp")
     else
         assert(text:find("CI not reported", 1, true) and not text:find("CI passed", 1, true),
             "Missing CI metadata must never imply success")
+        assert(text:find("Last activity unavailable", 1, true), "Missing activity must be explicit in the details")
     end
 end
 

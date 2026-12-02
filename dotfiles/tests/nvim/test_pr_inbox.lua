@@ -58,6 +58,7 @@ package.loaded["fzf-lua"] = { fzf_exec = function(lines, options)
 end }
 vim.notify = function(message, level) notices[#notices + 1] = { message, level } end
 vim.system = function(command, options, callback)
+    if command[1] == "git" then return { wait = function() return { code = 1 } end } end
     requests[#requests + 1] = { command = command, body = vim.json.decode(options.stdin) }
     local response = table.remove(responses, 1)
     assert(response, "Unexpected GitHub request")
@@ -67,35 +68,26 @@ local function response(data)
     return { code = 0, stdout = vim.json.encode({ data = data }) }
 end
 local function page(nodes, more, cursor)
-    return response({ search = {
+    return response({ viewer = { login = "bart" }, matches = {
         nodes = nodes, issueCount = #nodes,
         pageInfo = { hasNextPage = more or false, endCursor = cursor or vim.NIL },
     } })
 end
 local function combined(parts)
-    local data = {}
-    for source, result in pairs(parts) do
-        data[source] = vim.json.decode(result.stdout).data.search
+    local pages = {}
+    for _, source in ipairs({ "review", "authored", "team", "reviewed" }) do
+        pages[#pages + 1] = parts[source] or page({})
     end
-    return response(data)
+    return pages
 end
 local function run(group, pages)
     requests, notices, picked, opened = {}, {}, nil, nil
-    responses = {}
-    local source_group = (group == "review" or group == "team") and group or "authored"
-    for index, result in ipairs(pages) do
-        local ok, body = pcall(vim.json.decode, result.stdout or "")
-        if group ~= "all" and ok and body.data and body.data.search then
-            local parts = { [source_group] = result }
-            if index == 1 then
-                for _, source_name in ipairs({ "review", "team", "authored" }) do
-                    if source_name ~= source_group then parts[source_name] = page({}) end
-                end
-            end
-            responses[#responses + 1] = combined(parts)
-        else
-            responses[#responses + 1] = result
-        end
+    if group == "all" then
+        responses = pages
+    else
+        local source_group = (group == "review" or group == "team") and group or "authored"
+        responses = combined({ [source_group] = pages[1] })
+        vim.list_extend(responses, pages, 2)
     end
     package.loaded["helpers.pr_inbox"] = nil
     require("helpers.pr_inbox").open(group)
@@ -109,13 +101,13 @@ run("action", {
     page({ pr({ number = 2, url = "https://github.com/example/repo/pull/2", reviewDecision = "CHANGES_REQUESTED" }),
         pr({ number = 3, url = "https://github.com/example/repo/pull/3", mergeable = "CONFLICTING" }) }),
 })
-assert(#requests == 2 and requests[2].body.variables.authoredAfter == "page-2", "Pagination was not followed")
+assert(#requests == 5 and requests[5].body.variables.after == "page-2", "Pagination was not followed")
 assert(not vim.tbl_contains(requests[1].command, "--cache"), "Snapshot fetch did not request fresh data")
 assert(#picked.items == 2, "Incorrect filtered or duplicate results")
 local preview_entry = picked.previewer.entries[picked.items[1]]
 assert(preview_entry.value == 2 and preview_entry.repo == "example/repo" and preview_entry.kind == "pull_request",
     "PR preview does not match the selected entry")
-assert(requests[1].body.variables.authoredSearch:find("author:@me", 1, true), "Authored filter missing")
+assert(requests[2].body.variables.search:find(" author:@me", 1, true), "Authored filter missing")
 picked.actions.enter({ picked.items[1] })
 assert(opened[1] == 2 and opened[2] == "example/repo", "Selected PR did not open in Octo")
 picked.actions.enter({})
@@ -130,10 +122,10 @@ picked.actions["ctrl-b"]({ picked.items[1] })
 assert(browser_url == "https://github.com/example/repo/pull/2", "Browser action failed")
 
 run("review", { page({ pr({ reviewDecision = "REVIEW_REQUIRED" }) }) })
-assert(requests[1].body.variables.reviewSearch:find("user-review-requested:@me", 1, true), "Direct review filter missing")
+assert(requests[1].body.variables.search:find("user-review-requested:@me", 1, true), "Direct review filter missing")
 assert(#picked.items == 1, "Review picker incorrectly filters by authored state")
 run("team", { page({ pr() }) })
-assert(requests[1].body.variables.teamSearch:find("team-review-requested-user:@me", 1, true), "Team review filter missing")
+assert(requests[3].body.variables.search:find("team-review-requested-user:@me", 1, true), "Team review filter missing")
 
 run("drafts", { page({ pr({ isDraft = true }), pr() }) })
 assert(#picked.items == 1 and picked.items[1]:find("%[Draft%]"), "Draft filter failed")
@@ -151,7 +143,7 @@ run("action", {
 })
 assert(not picked and notices[#notices][2] == vim.log.levels.ERROR, "API error did not stop the picker")
 run("ready", { { code = 0, stdout = '{"errors":[{"message":"Permission denied"}]}' } })
-assert(not picked and notices[#notices][1] == "Permission denied", "GraphQL error was not reported")
+assert(not picked and notices[#notices][1]:find("Permission denied", 1, true), "GraphQL error was not reported")
 run("ready", { { code = 0, stdout = "invalid JSON" } })
 assert(not picked and notices[#notices][2] == vim.log.levels.ERROR, "Invalid JSON was not reported")
 
@@ -162,21 +154,18 @@ local action = pr({ reviewDecision = "CHANGES_REQUESTED" })
 local draft = pr({ isDraft = true })
 local waiting = pr({ reviewDecision = "REVIEW_REQUIRED" })
 local ready = pr()
-run("all", {
-    combined({
+run("all", vim.list_extend(combined({
         review = page({ direct, action }),
         team = page({ direct, team }),
         authored = page({ draft, waiting, action }, true, "authored-2"),
-    }),
-    combined({ authored = page({ ready }) }),
-})
+    }), { page({ ready }) }))
 assert(#picked.items == 6, "Combined inbox did not deduplicate all sources")
-assert(#requests == 2 and requests[2].body.variables.authoredAfter == "authored-2", "Combined inbox lost pagination")
-assert(requests[2].body.variables.reviewSearch == nil and requests[2].body.variables.teamSearch == nil,
+assert(#requests == 5 and requests[5].body.variables.after == "authored-2", "Combined inbox lost pagination")
+assert(requests[5].body.variables.search == requests[2].body.variables.search,
     "Completed sources were fetched again")
-assert(requests[1].body.variables.reviewSearch:find("user-review-requested:@me", 1, true)
-    and requests[1].body.variables.teamSearch:find("team-review-requested-user:@me", 1, true)
-    and requests[1].body.variables.authoredSearch:find("author:@me", 1, true), "Combined filters are incomplete")
+assert(requests[1].body.variables.search:find("user-review-requested:@me", 1, true)
+    and requests[3].body.variables.search:find("team-review-requested-user:@me", 1, true)
+    and requests[2].body.variables.search:find(" author:@me", 1, true), "Combined filters are incomplete")
 assert(picked.items[1]:find("REVIEW") and picked.items[1]:find("TEAM"),
     "Overlapping review memberships were lost")
 assert(picked.items[2]:find("REVIEW") and picked.items[2]:find("ACTION"),
@@ -206,34 +195,32 @@ end
 
 -- Refreshing an individual list replaces the shared snapshot for all lists.
 shared_inbox.open("action")
-responses = { combined({ review = page({}), team = page({}), authored = page({ action }) }) }
+responses = combined({ authored = page({ action }) })
 picked.actions["ctrl-r"]()
 assert(vim.wait(1000, function() return #responses == 0 end))
 vim.wait(20, function() return false end)
-assert(#requests == shared_requests + 1 and #picked.items == 1 and picked.prompt:find("Needs action", 1, true),
+assert(#requests == shared_requests + 4 and #picked.items == 1 and picked.prompt:find("Needs action", 1, true),
     "Individual refresh did not retain the selected filter")
 shared_inbox.open("all")
-assert(#requests == shared_requests + 1 and #picked.items == 1, "Individual refresh did not update the combined snapshot")
+assert(#requests == shared_requests + 4 and #picked.items == 1, "Individual refresh did not update the combined snapshot")
 
-run("all", { combined({ review = page({}), team = page({}), authored = page({}) }) })
-assert(#requests == 1, "A single-page combined inbox needs more than one request")
+run("all", combined({}))
+assert(#requests == 4, "A single-page combined inbox needs one request per source")
 assert(not picked and notices[#notices][1]:find("No PRs"), "Empty combined inbox was not reported")
-run("all", { combined({ review = page({ direct }), team = page({}), authored = page({}) }) })
-responses = { combined({ review = page({ direct }), team = page({}), authored = page({}) }) }
+run("all", combined({ review = page({ direct }) }))
+responses = combined({ review = page({ direct }) })
 picked.actions["ctrl-r"]()
 assert(vim.wait(1000, function() return #responses == 0 end), "Forced refresh did not finish")
 vim.wait(20, function() return false end)
 assert(not vim.tbl_contains(requests[#requests].command, "--cache"), "Forced refresh used cached results")
-run("all", {
-    combined({ review = page({ direct }), team = page({}), authored = page({}, true, "more") }),
-    { code = 1, stderr = "Access denied" },
-})
+run("all", vim.list_extend(combined({ review = page({ direct }), authored = page({}, true, "more") }),
+    { { code = 1, stderr = "Access denied" } }))
 assert(not picked and notices[#notices][2] == vim.log.levels.ERROR, "Incomplete combined inbox was displayed")
 
 -- Startup prefetch fills the session snapshot without displaying a picker.
 package.loaded["helpers.pr_inbox"] = nil
 requests, notices, picked = {}, {}, nil
-responses = { combined({ review = page({ direct }), team = page({}), authored = page({}) }) }
+responses = combined({ review = page({ direct }) })
 local inbox = require("helpers.pr_inbox")
 inbox.prefetch()
 assert(not picked, "Background prefetch opened a picker")
@@ -241,7 +228,7 @@ assert(not picked, "Background prefetch opened a picker")
 inbox.open("all")
 assert(vim.wait(1000, function() return #responses == 0 end))
 vim.wait(20, function() return false end)
-assert(#requests == 1 and picked and #picked.items == 1, "Foreground open duplicated the prefetch")
+assert(#requests == 4 and picked and #picked.items == 1, "Foreground open duplicated the prefetch")
 local request_count = #requests
 picked = nil
 inbox.open("all")
@@ -252,7 +239,7 @@ assert(#requests == request_count, "Fresh snapshot triggered an unnecessary pref
 -- A stale snapshot is usable immediately while its replacement loads.
 local real_time = os.time
 os.time = function() return real_time() + 31 end
-responses = { combined({ review = page({ team }), team = page({}), authored = page({}) }) }
+responses = combined({ review = page({ team }) })
 inbox.open("all")
 assert(picked.items[1]:find("#" .. direct.number .. " ", 1, true), "Stale snapshot did not open immediately")
 assert(picked.header:find("background refresh requested", 1, true), "Snapshot refresh was not disclosed")
@@ -267,7 +254,7 @@ os.time = real_time
 -- A host/account context change must not display the old snapshot.
 local previous_host = vim.env.GH_HOST
 vim.env.GH_HOST = "github.example.invalid"
-responses = { combined({ review = page({ ready }), team = page({}), authored = page({}) }) }
+responses = combined({ review = page({ ready }) })
 picked = nil
 inbox.open("all")
 assert(not picked, "Another host's snapshot was reused")
@@ -279,17 +266,17 @@ vim.env.GH_HOST = previous_host
 -- A failed background request is quiet, and a later foreground open can retry.
 package.loaded["helpers.pr_inbox"] = nil
 requests, notices, picked = {}, {}, nil
-responses = { { code = 1, stderr = "Offline" } }
+responses = combined({ review = { code = 1, stderr = "Offline" } })
 inbox = require("helpers.pr_inbox")
 inbox.prefetch()
 assert(vim.wait(1000, function() return #responses == 0 end))
 vim.wait(20, function() return false end)
 assert(not picked and #notices == 0, "A background failure interrupted the editor")
-responses = { combined({ review = page({ direct }), team = page({}), authored = page({}) }) }
+responses = combined({ review = page({ direct }) })
 inbox.open("all")
 assert(vim.wait(1000, function() return #responses == 0 end))
 vim.wait(20, function() return false end)
-assert(picked and #requests == 2, "Failed prefetch blocked a foreground retry")
+assert(picked and #requests == 8, "Failed prefetch blocked a foreground retry")
 
 -- An interactive editor warms the inbox after startup and when focus returns.
 local real_uis, real_defer = vim.api.nvim_list_uis, vim.defer_fn
@@ -305,10 +292,13 @@ assert(prefetches == 2, "Startup or focus prefetch was not triggered")
 vim.api.nvim_del_augroup_by_name("PrInboxPrefetch")
 vim.api.nvim_list_uis, vim.defer_fn = real_uis, real_defer
 
--- The plugin registers exactly the approved shortcuts and no old prefix.
+-- The plugin registers the queue and picker shortcuts.
 local spec = dofile(root .. "/nvim/lua/plugins/octo.lua")
 local keys = {}
 for _, mapping in ipairs(spec.keys) do keys[#keys + 1] = mapping[1] end
-assert(vim.deep_equal(keys, { "<leader>pp", "<leader>pr", "<leader>pt", "<leader>pd", "<leader>pw", "<leader>pa", "<leader>pm" }))
+assert(vim.deep_equal(keys, {
+    "<leader>pc", "<leader>pp", "<leader>pi", "<leader>pr", "<leader>pt", "<leader>pd", "<leader>pw", "<leader>pa",
+    "<leader>pm",
+}))
 vim.system = real_system
 print("PASS: PR inbox classification, pagination, filters, picker actions, errors, and mappings")
