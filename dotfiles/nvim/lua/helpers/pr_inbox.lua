@@ -69,6 +69,25 @@ local search_fields = [[
         timelineItems(last: 1, itemTypes: [REVIEW_REQUESTED_EVENT]) {
           nodes { ... on ReviewRequestedEvent { id createdAt } }
         }
+        reviewRequests(first: 30) @include(if: $authored) {
+          nodes {
+            requestedReviewer {
+              ... on User { login }
+              ... on Bot { login }
+              ... on Team { slug organization { login } }
+              ... on Mannequin { login }
+            }
+          }
+          pageInfo { hasNextPage }
+        }
+        latestReviews(first: 30) @include(if: $authored) {
+          nodes { author { login __typename } state commit { oid } }
+          pageInfo { hasNextPage }
+        }
+        latestOpinionatedReviews(first: 30) @include(if: $authored) {
+          nodes { author { login __typename } state commit { oid } }
+          pageInfo { hasNextPage }
+        }
         mergeable mergeStateStatus reviewDecision isInMergeQueue
         repository { nameWithOwner }
         commits(last: 1) {
@@ -204,7 +223,7 @@ local function fetch_combined(callback, on_error)
     local remaining = #sources
     local failed = false
     local query = [[
-        query($search: String!, $first: Int!, $after: String) {
+        query($search: String!, $first: Int!, $after: String, $authored: Boolean!) {
             viewer { login }
             matches: search(query: $search, type: ISSUE, first: $first, after: $after) {
     ]] .. search_fields .. "} }"
@@ -235,7 +254,8 @@ local function fetch_combined(callback, on_error)
         results[source] = items
         local search = "is:pr is:open " .. filter_for(source, "@me") .. " sort:updated-desc"
         local function page(after, size, fetched)
-            local variables = { search = search, first = math.min(size, 1000 - fetched), after = after }
+            local variables = { search = search, first = math.min(size, 1000 - fetched), after = after,
+                authored = source == "authored" }
             graphql(query, variables, function(data)
                 if failed then return end
                 local connection = data.matches

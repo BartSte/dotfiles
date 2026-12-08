@@ -1,5 +1,6 @@
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":h:h")
 vim.opt.rtp:append(root)
+vim.g.maplocalleader = ","
 local temporary = vim.fn.tempname()
 local directory = temporary .. "/worktree with spaces"
 vim.fn.mkdir(directory, "p")
@@ -33,6 +34,7 @@ local ok, err = xpcall(function()
     end }
     package.loaded["octo.config"] = { values = { gh_cmd = "gh" } }
     local calls, sessions, notices = {}, {}, {}
+    local response_session, switched_to
     local fail_preparation, stale, closed, fail_launch, missing_codex = false, false, false, false, false
     local mergeable, fresh_author = "CONFLICTING", nil
     vim.notify = function(message) notices[#notices + 1] = message end
@@ -42,7 +44,16 @@ local ok, err = xpcall(function()
         local result = { code = 0, stderr = "", stdout = "" }
         if argv[1] == "tmux" then
             local command = vim.list_slice(argv, 2)
-            if command[1] == "new-window" then
+            if command[1] == "switch-client" then
+                -- The headless server has no attached client. Select the target window to check the target.
+                local target = command[3]
+                local done = callback
+                callback = function(switch_result)
+                    done(switch_result)
+                    vim.schedule(function() switched_to = target end)
+                end
+                command[1] = "select-window"
+            elseif command[1] == "new-window" then
                 if fail_launch then
                     callback({ code = 1, stdout = "", stderr = "Synthetic tmux launch failure" })
                     return
@@ -74,7 +85,14 @@ local ok, err = xpcall(function()
             result.stderr = fail_preparation and "Synthetic worktree update failure" or ""
             result.stdout = directory .. "\n"
         elseif argv[1] == "tsp" then
-            assert(argv[2] == directory)
+            if argv[2] == "--prepare-only" then
+                assert(argv[3] == directory)
+                response_session = response_session or run_tmux("new-session", "-d", "-P", "-F", "#{session_id}",
+                    "-s", "response", "-n", "nvim", "-c", directory, "cat")
+                result.stdout = response_session .. "\n"
+            else
+                assert(argv[2] == directory)
+            end
         else error("Unexpected command: " .. argv[1]) end
         callback(result)
     end
@@ -94,21 +112,23 @@ local ok, err = xpcall(function()
         end
     end
     local function action(key) return assert(mapping(key), "Missing mapping: " .. key)() end
-    local function wait_for_session(count)
+    local function wait_for_session(count, target)
         assert(vim.wait(3000, function()
             return #sessions == count and vim.fn.filereadable(sessions[count].output) == 1
-                and run_tmux("display-message", "-p", "-t", "queue:", "#{@pr_attention_url}") == pr.url
-        end), "Codex window did not start and become active")
+                and run_tmux("list-panes", "-s", "-t", target or source, "-F", "#{@pr_attention_url}"):find(pr.url, 1, true)
+        end), "Codex window did not start and register the PR")
         vim.wait(50)
         local captured = vim.json.decode(table.concat(vim.fn.readfile(sessions[count].output), "\n"))
+        assert(run_tmux("display-message", "-p", "-t", "queue:", "#{pane_id}") == source,
+            "A new Codex window must keep tmux focus on the queue")
         assert(captured.directory == directory and captured.prompt == sessions[count].prompt,
-            "tmux must preserve the worktree and prompt literally, including $pr-post")
+            "tmux must preserve the worktree and prompt literally")
         assert(vim.api.nvim_get_current_buf() == buffer and #vim.api.nvim_list_tabpages() == tabs,
             "Codex must leave Neovim on the queue without opening terminal buffers or tabs")
         return captured
     end
-    local function close_codex()
-        run_tmux("kill-window", "-t", "queue:")
+    local function close_codex(pane)
+        run_tmux("kill-window", "-t", pane)
     end
     for _, key in ipairs({ "c", "C", "m", "M" }) do assert(not mapping(key), "Old Codex action remains: " .. key) end
     select_pr()
@@ -139,9 +159,8 @@ local ok, err = xpcall(function()
         assert(prompt:find(text, 1, true), "Missing review requirement: " .. text)
     end
     local first_calls = #calls
-    run_tmux("select-window", "-t", source)
     action("R")
-    assert(vim.wait(1000, function() return #calls == first_calls + 3 end))
+    assert(vim.wait(1000, function() return #calls == first_calls + 2 end))
     vim.wait(50)
     assert(#sessions == 1 and run_tmux("display-message", "-p", "-t", "queue:", "#{pane_id}") == captured.pane,
         "Repeated actions must return to the existing Codex window")
@@ -163,10 +182,10 @@ local ok, err = xpcall(function()
     select_pr()
     first_calls, stale = #calls, true
     action("R")
-    assert(vim.wait(1000, function() return #calls == first_calls + 3 end))
+    assert(vim.wait(1000, function() return #calls == first_calls + 2 end))
     vim.wait(50)
     assert(#sessions == 1, "An existing conversation must reopen without preparing or resetting its worktree")
-    close_codex()
+    close_codex(captured.pane)
 
     calls, stale, fail_preparation = {}, false, true
     action("R")
@@ -191,6 +210,11 @@ local ok, err = xpcall(function()
     fail_launch = false
 
     calls = {}
+    action(",po")
+    assert(vim.wait(1000, function() return #calls == 4 end))
+    assert(calls[4][1] == "tsp" and #sessions == 1)
+
+    calls = {}
     action("F")
     assert(vim.wait(1000, function() return notices[#notices]:find("own PRs only", 1, true) ~= nil end))
     assert(#calls == 1, "A colleague's PR must not prepare a resolver worktree")
@@ -207,7 +231,8 @@ local ok, err = xpcall(function()
     assert(#sessions == 1, "A PR without conflicts must not start a resolver")
     calls, mergeable = {}, "CONFLICTING"
     action("F")
-    wait_for_session(2)
+    assert(vim.wait(1000, function() return response_session ~= nil end))
+    local conflict = wait_for_session(2, response_session)
     assert(sessions[2].notify == nil, "Conflict resolution must not enable review notifications")
     prompt = sessions[2].prompt
     for _, text in ipairs({ pr.url, pr.headRefOid, "rebasing", "commit all intended", "no unfinished Git operation",
@@ -216,12 +241,66 @@ local ok, err = xpcall(function()
         "only remaining Git operation" }) do
         assert(prompt:find(text, 1, true), "Missing conflict requirement: " .. text)
     end
-    close_codex()
-    calls = {}
-    action("w")
-    assert(vim.wait(1000, function() return #calls == 3 end))
-    assert(calls[3][1] == "tsp" and #sessions == 2)
-    print("PASS: real isolated tmux windows, literal prompts, window switching, restart reuse, unchanged Neovim UI, and failure recovery")
+    calls, switched_to, stale = {}, nil, true
+    action(",po")
+    assert(vim.wait(1000, function() return switched_to == response_session .. ":nvim" end))
+    assert(#calls == 2, "The editor must open directly after a rebase without checking out the remote head")
+    stale = false
+
+    calls, pr.author.login = {}, "colleague"
+    action("A")
+    assert(vim.wait(1000, function() return notices[#notices] == "Review response is available for your own PRs only." end))
+    assert(#calls == 1, "A colleague's PR must not prepare a response worktree")
+    calls, pr.author.login, fresh_author = {}, "bart", "colleague"
+    action("A")
+    assert(vim.wait(1000, function() return notices[#notices] == "Review response requires an open PR that you authored." end))
+    assert(#calls == 2, "A response requires fresh confirmation of ownership")
+    calls, fresh_author, mergeable = {}, nil, "MERGEABLE"
+    action("A")
+    captured = wait_for_session(3, response_session)
+    assert(sessions[3].notify == nil, "Review response must not enable review notifications")
+    for _, text in ipairs({ pr.url, pr.headRefOid, "$pr-respond", "numbered changes and replies",
+        "approval before making local changes or commits", "separate final approval before pushing commits or posting replies",
+        ":DiffviewOpen", "<localleader>po in PR Attention", "_Codex (AI) for Bart._" }) do
+        assert(captured.prompt:find(text, 1, true), "Missing response requirement: " .. text)
+    end
+    first_calls, switched_to = #calls, nil
+    action("A")
+    assert(vim.wait(1000, function() return switched_to == captured.pane end))
+    vim.wait(50)
+    assert(#calls == first_calls + 2 and #sessions == 3
+        and run_tmux("display-message", "-p", "-t", "response:", "#{pane_id}") == captured.pane,
+        "Repeated response actions must return to the existing Codex window")
+    switched_to = nil
+    action("F")
+    assert(vim.wait(1000, function() return switched_to == conflict.pane end),
+        "Conflict resolution must reopen its own pane while a response is open for the same PR")
+
+    action("R")
+    local review = wait_for_session(4)
+    switched_to = nil
+    action("R")
+    assert(vim.wait(1000, function() return switched_to == review.pane end),
+        "Review must reopen its own pane while author tasks are open for the same PR")
+    close_codex(captured.pane)
+    close_codex(conflict.pane)
+    close_codex(review.pane)
+
+    calls, switched_to, stale = {}, nil, true
+    action(",po")
+    assert(vim.wait(1000, function() return switched_to == response_session .. ":nvim" end))
+    assert(#calls == 2 and #sessions == 4, "The editor must open directly after Codex exits, regardless of the PR head")
+
+    run_tmux("kill-session", "-t", response_session)
+    local legacy = run_tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "queue:",
+        "-n", "codex-example-project-42", "-c", directory, "cat")
+    run_tmux("set-option", "-p", "-t", legacy, "@pr_attention_url", pr.url)
+    calls, switched_to, response_session = {}, nil, nil
+    action(",po")
+    assert(vim.wait(1000, function() return response_session and switched_to == response_session .. ":nvim" end),
+        "The editor must open for a conflict window started before dedicated PR sessions were added")
+    assert(#calls == 4 and calls[2][1] == "tsp", "Opening a legacy conflict worktree must avoid checking the GitHub head")
+    print("PASS: detached tmux launch, literal prompts, window switching, restart reuse, unchanged Neovim UI, and failure recovery")
 end, debug.traceback)
 actual_system(isolated_tmux({ "kill-server" }), { text = true }):wait()
 vim.system, vim.fn.executable = actual_system, actual_executable

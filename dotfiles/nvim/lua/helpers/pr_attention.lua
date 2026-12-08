@@ -92,7 +92,7 @@ local function scratch(title, lines, filetype)
     vim.api.nvim_buf_set_name(buffer, "pr-attention://" .. title .. "/" .. buffer)
     vim.api.nvim_buf_set_lines(buffer, 0, -1, false, lines)
     vim.bo[buffer].modifiable = false
-    vim.keymap.set("n", "q", "<cmd>close<CR>", { buffer = buffer, silent = true })
+    vim.keymap.set("n", "<C-c>", "<cmd>close<CR>", { buffer = buffer, silent = true })
     return buffer
 end
 
@@ -101,14 +101,36 @@ local function show_details()
     local focused = vim.api.nvim_get_current_buf() == board and rows[vim.api.nvim_win_get_cursor(0)[1]]
     vim.api.nvim_buf_clear_namespace(board, detail_namespace, 0, -1)
     for line, detail in pairs(detail_rows) do
-        if detail.blocker or (focused and focused.url == detail.pr.url) then
+        local selected = focused and focused.url == detail.pr.url
+        if detail.blocker or selected or #detail.review_actions > 0 then
             local lines = { detail.parts }
-            if focused and focused.url == detail.pr.url then vim.list_extend(lines, detail.context) end
+            vim.list_extend(lines, detail.review_actions)
+            if selected then vim.list_extend(lines, detail.context) end
             vim.api.nvim_buf_set_extmark(board, detail_namespace, line - 1, 0, {
                 virt_lines = lines,
             })
         end
     end
+end
+
+local function review_details(status, indent, context)
+    local actions = {}
+    if not status then return actions end
+    local function append(lines, text, group)
+        lines[#lines + 1] = { { indent }, { text, group } }
+    end
+    if status.request then append(actions, "Request review", "DiagnosticWarn") end
+    for _, reviewer in ipairs(status.rerequest) do
+        append(actions, "Consider re-requesting @" .. reviewer, "DiagnosticWarn")
+    end
+    for _, reviewer in ipairs(status.address) do
+        append(context, "Address feedback from @" .. reviewer, "DiagnosticWarn")
+    end
+    for _, reviewer in ipairs(status.waiting) do
+        append(context, "Waiting on @" .. reviewer, "PrAttentionMuted")
+    end
+    if status.incomplete then append(context, "Review request status incomplete", "PrAttentionMuted") end
+    return actions
 end
 
 local function pr_context(pr, login, indent, width, activity)
@@ -203,7 +225,8 @@ local function render()
         local buckets, checked, waiting, active = { {}, {}, {}, {} }, 0, 0, 0
         local pr_width, added_width, removed_width = 0, 0, 0
         for _, pr in ipairs(snapshot.prs) do
-            local group, status, reason, quiet = memory.describe(pr, snapshot.login, checkpoints[pr.url])
+            local reviews = memory.review_requests(pr, snapshot.login)
+            local group, status, reason, quiet = memory.describe(pr, snapshot.login, checkpoints[pr.url], nil, reviews)
             if status == "CHECKED" or status == "SNOOZED" then checked = checked + 1
             elseif quiet then waiting = waiting + 1
             else active = active + 1 end
@@ -217,6 +240,7 @@ local function render()
                 removed_width = math.max(removed_width, vim.fn.strdisplaywidth(removed))
                 buckets[group][#buckets[group] + 1] = {
                     pr = pr, status = status, reason = reason, label = label, added = added, removed = removed,
+                    reviews = reviews,
                 }
             end
         end
@@ -262,19 +286,20 @@ local function render()
                 local reason = item.reason:gsub("%c", " ")
                 local parts = { { indent }, { item.status, "PrAttentionStatus" .. item.status:gsub("%W", "") },
                     { "  ·  " .. reason, "PrAttentionMuted" } }
-                detail_rows[#lines] = { pr = pr, parts = parts,
-                    context = pr_context(pr, snapshot.login, indent, width, activity),
+                local context = pr_context(pr, snapshot.login, indent, width, activity)
+                detail_rows[#lines] = { pr = pr, parts = parts, context = context,
+                    review_actions = review_details(item.reviews, indent, context),
                     blocker = reason:lower():find("fail", 1, true) }
             end
         end
         add("")
         add(margin .. string.rep("─", math.max(1, math.min(width - 2 * #margin, 72))), "PrAttentionRule")
-        controls({ { "o", "open" }, { "R", "review" }, { "F", "conflicts" },
-            { "r", "refresh" }, { "?", "keys" } })
+        controls({ { "<CR>", "open" }, { "R", "review" }, { "F", "conflicts" }, { "A", "respond" },
+            { "<C-r>", "refresh" }, { "?", "keys" } })
         if show_all then add(margin .. "Showing all PRs · a to hide quiet items", "PrAttentionMuted") end
     else
         add("  No PR snapshot available.", "PrAttentionMuted")
-        controls({ { "r", "refresh" }, { "q", "close" } })
+        controls({ { "<C-r>", "refresh" }, { "<C-c>", "close" } })
     end
     vim.bo[board].modifiable = true
     vim.api.nvim_buf_set_lines(board, 0, -1, false, lines)
@@ -326,12 +351,13 @@ local function show_keys()
         "# PR attention", "", "Status", "    New PR", "    Updated code", "    New activity",
         "    Action required", "    Checked locally", "  󰒲  Deferred", "    Waiting for others",
         "    Previously reviewed", "    Merge candidate", "    Draft", "",
-        "Open", "  o  Open in Octo", "  b  Open in the browser",
-        "  D  Changes since the last assessment", "  w  Open the worktree",
+        "Open", "  <CR>  Open in Octo", "  <C-b>  Open in the browser",
+        "  D  Code changes and feedback since the last assessment", "  <localleader>po  Open the PR worktree editor",
         "", "Codex", "  R  Review the PR and add findings to a pending review automatically",
         "  F  Rebase and resolve your PR conflicts; commit everything and stop before pushing",
+        "  A  Assess feedback in a dedicated PR session",
         "", "Queue", "  d  Mark this snapshot checked", "  s  Defer until tomorrow", "  u  Undo the local checkpoint",
-        "  a  Show or hide quiet PRs", "  r  Refresh", "  q  Close", "", "Press q to return.",
+        "  a  Show or hide quiet PRs", "  <C-r>  Refresh", "  <C-c>  Close", "", "Press <C-c> to return.",
     })
 end
 
@@ -365,40 +391,124 @@ local function command(arguments, callback, on_error)
         end))
 end
 
+local function append_comparison(lines, comparison, baseline, head)
+    if not baseline then
+        lines[#lines + 1] = "Open the full PR in Octo to see the code changes before your first assessment."
+        return
+    end
+    if baseline == head then
+        lines[#lines + 1] = "The PR head matches the last assessment."
+        return
+    end
+    if not comparison then return end
+    vim.list_extend(lines, { baseline .. " → " .. head, "", "Comparison: " .. comparison.status })
+    if comparison.status ~= "ahead" then
+        lines[#lines + 1] = "History diverged or moved backwards. Compare both snapshots in the worktree."
+    end
+    vim.list_extend(lines, { "", "~~~diff" })
+    for _, file in ipairs(comparison.files or {}) do
+        local previous = file.previous_filename or file.filename
+        vim.list_extend(lines, { "diff --git a/" .. previous .. " b/" .. file.filename,
+            "--- a/" .. previous, "+++ b/" .. file.filename })
+        if type(file.patch) == "string" then vim.list_extend(lines, vim.split(file.patch, "\n", { plain = true }))
+        else lines[#lines + 1] = "[Patch unavailable: inspect this file in Octo or the worktree.]" end
+    end
+    lines[#lines + 1] = "~~~"
+    if #(comparison.files or {}) >= 300 then
+        lines[#lines + 1] = "GitHub returns at most 300 files. Use the worktree for a complete comparison."
+    end
+end
+
+local function collect_feedback(items, pages, kind, login, since)
+    for _, page in ipairs(pages) do
+        for _, item in ipairs(page) do
+            local author = type(item.user) == "table" and item.user.login or nil
+            local timestamp = item.updated_at or item.submitted_at
+            if item.state ~= "PENDING" and author ~= login and type(timestamp) == "string"
+                and (not since or timestamp > since) then
+                local description = kind
+                if type(item.state) == "string" then description = description .. " (" .. item.state .. ")" end
+                if type(item.path) == "string" then
+                    description = description .. " · " .. item.path:gsub("%c", " ")
+                    if type(item.line) == "number" then description = description .. ":" .. item.line end
+                end
+                items[#items + 1] = { description = description, author = author and "@" .. author or "Unknown author",
+                    time = timestamp, body = item.body, url = type(item.html_url) == "string" and item.html_url or "" }
+            end
+        end
+    end
+end
+
 local function changes()
     local pr = selected()
     if not pr then return end
-    local baseline, source = memory.baseline(pr, snapshot.login, checkpoints[pr.url])
-    if not baseline then notify("No review baseline. Open the complete PR in Octo."); return end
-    if baseline == pr.headRefOid then
-        notify("The head matches your " .. source .. ". Inspect conversations and requests in Octo.")
-        return
+    local login, host = snapshot.login, snapshot.host
+    local baseline, source, since = memory.baseline(pr, login, checkpoints[pr.url])
+    local repo = "repos/" .. pr.repository.nameWithOwner
+    local pull = repo .. "/pulls/" .. pr.number
+    local requests = {
+        { name = "PR comments", endpoint = repo .. "/issues/" .. pr.number .. "/comments", kind = "Comment" },
+        { name = "reviews", endpoint = pull .. "/reviews", kind = "Review" },
+        { name = "inline comments", endpoint = pull .. "/comments", kind = "Inline comment" },
+    }
+    if baseline and baseline ~= pr.headRefOid then
+        requests[#requests + 1] = { name = "code comparison", endpoint = repo .. "/compare/" .. baseline .. "..." .. pr.headRefOid }
     end
-    local endpoint = "repos/" .. pr.repository.nameWithOwner .. "/compare/" .. baseline .. "..." .. pr.headRefOid
-    feedback("Loading changes for " .. label(pr) .. "...")
-    command({ "api", "--hostname", snapshot.host, endpoint }, function(output)
-        local comparison = vim.json.decode(output)
-        local lines = { "# Changes since " .. source, "", baseline .. " -> " .. pr.headRefOid,
-            "Comparison: " .. comparison.status, "" }
-        if comparison.status ~= "ahead" then
-            lines[#lines + 1] = "History diverged or moved backwards. This comparison cannot establish the full delta."
-            lines[#lines + 1] = "Inspect the complete PR in Octo and compare both snapshots in the worktree."
+    local items, errors, remaining, comparison = {}, {}, #requests, nil
+    local function finish()
+        remaining = remaining - 1
+        if remaining > 0 then return end
+        table.sort(items, function(a, b)
+            if a.time == b.time then return a.url < b.url end
+            return a.time > b.time
+        end)
+        local title = since and ("Changes since " .. source .. " (" .. since .. ")") or "PR changes and feedback"
+        local lines = { "# " .. label(pr), "", title, "", "## Feedback", "" }
+        for _, item in ipairs(items) do
+            vim.list_extend(lines, { "### " .. item.description .. " · " .. item.author .. " · " .. item.time, "", item.url })
+            if type(item.body) == "string" and item.body ~= "" then
+                lines[#lines + 1] = ""
+                for _, line in ipairs(vim.split(item.body, "\r?\n")) do
+                    lines[#lines + 1] = "    " .. line:gsub("%c", " ")
+                end
+            end
+            lines[#lines + 1] = ""
         end
-        for _, file in ipairs(comparison.files or {}) do
-            vim.list_extend(lines, { "", "diff --git a/" .. (file.previous_filename or file.filename) .. " b/" .. file.filename,
-                "--- a/" .. (file.previous_filename or file.filename), "+++ b/" .. file.filename })
-            if type(file.patch) == "string" then vim.list_extend(lines, vim.split(file.patch, "\n", { plain = true }))
-            else lines[#lines + 1] = "[Patch unavailable: inspect this file in Octo or the worktree.]" end
+        if #items == 0 then
+            local incomplete = errors["PR comments"] or errors.reviews or errors["inline comments"]
+            vim.list_extend(lines, { incomplete and "No feedback in the available results." or "No new feedback.", "" })
         end
-        if #(comparison.files or {}) >= 300 then
-            lines[#lines + 1] = "[GitHub returns at most 300 files. Use the worktree for a complete comparison.]"
+        vim.list_extend(lines, { "## Code changes", "" })
+        append_comparison(lines, comparison, baseline, pr.headRefOid)
+        if next(errors) then
+            vim.list_extend(lines, { "", "## Unavailable", "" })
+            for _, request in ipairs(requests) do
+                if errors[request.name] then lines[#lines + 1] = "- " .. request.name end
+            end
         end
-        scratch("changes-since-review", lines, "diff")
+        scratch("changes-since-review", lines)
         feedback("Opened changes for " .. label(pr) .. ".")
-    end)
+    end
+    feedback("Loading changes for " .. label(pr) .. "...")
+    for _, request in ipairs(requests) do
+        local arguments = { "api", "--hostname", host }
+        if request.kind then vim.list_extend(arguments, { "--paginate", "--slurp" }) end
+        arguments[#arguments + 1] = request.endpoint
+        command(arguments, function(output)
+            local data = vim.json.decode(output)
+            if request.kind then collect_feedback(items, data, request.kind, login, since)
+            else comparison = data end
+            finish()
+        end, function()
+            errors[request.name] = true
+            finish()
+        end)
+    end
 end
 
-local function open_worktree(pr, on_open, conflicts)
+local author_actions = { conflicts = "Conflict resolution", respond = "Review response" }
+
+local function open_worktree(pr, on_open, action)
     if not pr then return end
     if not vim.env.TMUX or vim.env.TMUX == "" then
         notify("Open Neovim inside tmux to use the worktree action."); return
@@ -408,6 +518,7 @@ local function open_worktree(pr, on_open, conflicts)
     opening = true
     feedback("Preparing the worktree for " .. label(pr) .. "...")
     local directory = context_directory
+    local login = snapshot.login
     -- Resolve fresh refs; tsp-pr keeps existing worktrees and their local changes.
     local fields = "baseRefName,headRefName,headRefOid"
         .. (on_open and ",author,state,mergeable" or "")
@@ -422,17 +533,16 @@ local function open_worktree(pr, on_open, conflicts)
             notify("This action requires an open PR.", vim.log.levels.WARN)
             return
         end
-        if conflicts then
-            if not refs.author or refs.author == vim.NIL or refs.author.login ~= snapshot.login or refs.state ~= "OPEN" then
-                opening = false
-                notify("Conflict resolution requires an open PR that you authored.", vim.log.levels.WARN)
-                return
-            end
-            if refs.mergeable == "MERGEABLE" then
-                opening = false
-                feedback("GitHub reports no merge conflicts for " .. label(pr) .. ".")
-                return
-            end
+        local author_action = author_actions[action]
+        if author_action and (not refs.author or refs.author == vim.NIL or refs.author.login ~= login) then
+            opening = false
+            notify(author_action .. " requires an open PR that you authored.", vim.log.levels.WARN)
+            return
+        end
+        if action == "conflicts" and refs.mergeable == "MERGEABLE" then
+            opening = false
+            feedback("GitHub reports no merge conflicts for " .. label(pr) .. ".")
+            return
         end
         vim.system({ "tsp-pr", "--prepare-only", "--expected-head", pr.headRefOid, pr.repository.nameWithOwner,
             tostring(pr.number), refs.baseRefName, refs.headRefName },
@@ -464,14 +574,14 @@ local function open_worktree(pr, on_open, conflicts)
     end, function() opening = false end)
 end
 
-local function codex_prompt(pr, conflicts)
+local function codex_prompt(pr, action)
     local prompt = {
         "PR: " .. pr.url,
         "Expected PR head: " .. pr.headRefOid,
         "Read the repository instructions and refresh the PR metadata before starting.",
         "Verify that the remote PR head and local HEAD match the expected head. Stop if either differs.",
     }
-    if conflicts then
+    if action == "conflicts" then
         vim.list_extend(prompt, {
             "Resolve this PR's conflicts by rebasing its branch onto the current base branch.",
             "You are authorized to fetch, rebase, resolve conflicts, run tests, and commit all intended resolution changes locally.",
@@ -486,9 +596,19 @@ local function codex_prompt(pr, conflicts)
             "If tests fail or work remains blocked, explain the failure and do not claim the branch is ready to push.",
             "Do not push, post comments, or merge the PR without my explicit approval in this session.",
             "Show the final commits, resolution diff, test results, and exact force-push command for my inspection.",
+            "Tell me that <localleader>po in PR Attention opens Neovim in this worktree for inspection.",
             "Target the fresh PR source repository and branch explicitly in that command, including for forks.",
             "Use --force-with-lease=refs/heads/<source-branch>:<recorded-remote-SHA>; never use plain --force.",
             "Stop for my review. The only remaining Git operation on success must be the force push, which I can approve or run myself.",
+        })
+    elseif action == "respond" then
+        vim.list_extend(prompt, {
+            "Use $pr-respond to assess reviewer feedback on this PR and propose numbered changes and replies.",
+            "Ask for approval before making local changes or commits.",
+            "Ask for separate final approval before pushing commits or posting replies.",
+            "At final approval, show the worktree path and a :DiffviewOpen <expected-head>..<local-head> command with both commit SHAs.",
+            "Tell me that <localleader>po in PR Attention opens Neovim in this worktree for inspection.",
+            "End each proposed GitHub reply with this line: _Codex (AI) for Bart._",
         })
     else
         vim.list_extend(prompt, {
@@ -524,13 +644,95 @@ local function tmux(arguments, callback)
     end))
 end
 
-local function focus_codex(window, pane)
-    tmux({ "select-window", "-t", window }, function()
-        tmux({ "select-pane", "-t", pane }, function() opening = false end)
+local function prepare_worktree_session(pr, path, callback)
+    vim.system({ "tsp", "--prepare-only", path }, { text = true }, vim.schedule_wrap(function(result)
+        local session = vim.trim(result.stdout or "")
+        if result.code ~= 0 or not session:match("^%$%d+$") then
+            opening = false
+            local message = vim.trim(result.stderr or "")
+            notify(message ~= "" and message or "tsp did not return a PR session ID.", vim.log.levels.ERROR)
+            return
+        end
+        tmux({ "set-option", "-t", session, "@pr_attention_worktree_url", pr.url }, function() callback(session) end)
+    end))
+end
+
+local function worktree_session(pr, callback)
+    local legacy_name = "codex-" .. pr.repository.nameWithOwner:gsub("/", "-") .. "-" .. pr.number
+    local format = table.concat({ "#{session_id}", "#{@pr_attention_worktree_url}", "#{@pr_attention_response_url}",
+        "#{@pr_attention_url}", "#{@pr_attention_action}", "#{window_name}", "#{pane_start_path}" }, "\t")
+    tmux({ "list-panes", "-a", "-F", format }, function(output)
+        local legacy_path
+        for _, line in ipairs(vim.split(output, "\n", { trimempty = true })) do
+            local session, worktree_url, response_url, url, action, name, path =
+                unpack(vim.split(line, "\t", { plain = true }))
+            if worktree_url == pr.url or (worktree_url == "" and response_url == pr.url) then
+                callback(session)
+                return
+            end
+            if url == pr.url and action == "" and name == legacy_name then legacy_path = path end
+        end
+        if legacy_path and vim.fn.isdirectory(legacy_path) == 1 then
+            prepare_worktree_session(pr, legacy_path, callback)
+        else
+            callback(nil)
+        end
     end)
 end
 
-local function start_codex(conflicts)
+local function open_pr_editor()
+    local pr = selected()
+    if not pr then return end
+    if not vim.env.TMUX or vim.env.TMUX == "" then
+        open_worktree(pr)
+        return
+    end
+    if opening then feedback("A PR window is already opening."); return end
+    opening = true
+    worktree_session(pr, function(session)
+        if session then
+            tmux({ "switch-client", "-t", session .. ":nvim" }, function() opening = false end)
+        else
+            opening = false
+            open_worktree(pr)
+        end
+    end)
+end
+
+local function launch_codex(pr, action, path, session)
+    local name = "codex-" .. pr.repository.nameWithOwner:gsub("/", "-") .. "-" .. pr.number
+    local suffix = ({ review = " [reviewing]", conflicts = " [conflicts]", respond = " [respond]" })[action]
+    local window_name = name .. suffix
+    -- Multiple command arguments make tmux execute Codex directly, without shell interpolation.
+    local arguments = { "new-window", "-d", "-P", "-F", "#{pane_id}", "-t", session .. ":",
+        "-n", window_name, "-c", path, "codex", "--cd", path }
+    if action == "review" then
+        local notifier = vim.fn.expand("~/dotfiles-linux/bin/tmux-pr-review-notify")
+        local prompt_prefix = "PR: " .. pr.url .. "\nExpected PR head: " .. pr.headRefOid
+        local command = { notifier, name, label(pr), prompt_prefix }
+        vim.list_extend(arguments, { "-c", "notify=" .. vim.json.encode(command) })
+    end
+    arguments[#arguments + 1] = codex_prompt(pr, action)
+    tmux(arguments, function(created)
+        local pane = created:match("^(%%%d+)%s*$")
+        if not pane then
+            opening = false
+            notify("tmux did not return the Codex pane ID.", vim.log.levels.ERROR)
+            return
+        end
+        tmux({ "set-option", "-p", "-t", pane, "@pr_attention_url", pr.url, ";",
+            "set-option", "-p", "-t", pane, "@pr_attention_action", action }, function()
+            opening = false
+            if action == "review" then
+                notify(label(pr) .. " review started.")
+            else
+                notify(label(pr) .. " " .. author_actions[action]:lower() .. " started. Press <localleader>po to open its editor.")
+            end
+        end)
+    end)
+end
+
+local function start_codex(action)
     local pr = selected()
     if not pr then return end
     local source = vim.env.TMUX_PANE
@@ -544,50 +746,50 @@ local function start_codex(conflicts)
         return
     end
     opening = true
-    -- Pane metadata survives Neovim restarts. Dead panes cannot receive a new task.
-    tmux({ "list-panes", "-s", "-t", source, "-F",
-        "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_dead}\t#{@pr_attention_url}" }, function(output)
-        local session
-        for _, line in ipairs(vim.split(output, "\n", { trimempty = true })) do
-            local fields = vim.split(line, "\t", { plain = true })
-            session = session or fields[1]
-            if fields[4] == "0" and fields[5] == pr.url then
-                focus_codex(fields[2], fields[3])
-                return
-            end
-        end
+    local function prepare(session)
         opening = false
-        if not session then notify("Cannot identify the current tmux session.", vim.log.levels.ERROR); return end
-        if conflicts and (not pr.author or pr.author == vim.NIL or pr.author.login ~= snapshot.login) then
-            notify("Conflict resolution is available for your own PRs only.", vim.log.levels.WARN)
+        local author_action = author_actions[action]
+        if author_action and (not pr.author or pr.author == vim.NIL or pr.author.login ~= snapshot.login) then
+            notify(author_action .. " is available for your own PRs only.", vim.log.levels.WARN)
             return
         end
         open_worktree(pr, function(path)
-            local name = "codex-" .. pr.repository.nameWithOwner:gsub("/", "-") .. "-" .. pr.number
-            local window_name = conflicts and name or name .. " [reviewing]"
-            -- Multiple command arguments make tmux execute Codex directly, without shell interpolation.
-            local arguments = { "new-window", "-d", "-P", "-F", "#{window_id}\t#{pane_id}", "-t", session .. ":",
-                "-n", window_name, "-c", path, "codex", "--cd", path }
-            if not conflicts then
-                local notifier = vim.fn.expand("~/dotfiles-linux/bin/tmux-pr-review-notify")
-                local prompt_prefix = "PR: " .. pr.url .. "\nExpected PR head: " .. pr.headRefOid
-                local command = { notifier, name, label(pr), prompt_prefix }
-                vim.list_extend(arguments, { "-c", "notify=" .. vim.json.encode(command) })
+            if author_action then
+                prepare_worktree_session(pr, path, function(target) launch_codex(pr, action, path, target) end)
+            else
+                launch_codex(pr, action, path, session)
             end
-            arguments[#arguments + 1] = codex_prompt(pr, conflicts)
-            tmux(arguments, function(created)
-                local window, pane = created:match("^(%S+)\t(%S+)")
-                if not pane then
-                    opening = false
-                    notify("tmux did not return the Codex window and pane IDs.", vim.log.levels.ERROR)
+        end, action)
+    end
+    local fields = {
+        "#{session_id}", "#{pane_id}", "#{pane_dead}", "#{@pr_attention_url}",
+        "#{@pr_attention_action}", "#{window_name}", "#{@pr_attention_response_url}",
+    }
+    tmux({ "list-panes", "-a", "-F", table.concat(fields, "\t") }, function(output)
+        local session
+        for _, line in ipairs(vim.split(output, "\n", { trimempty = true })) do
+            local owner_session, pane, dead, url, pane_action, name, response_url =
+                unpack(vim.split(line, "\t", { plain = true }))
+            if pane == source then session = owner_session end
+            if dead == "0" and url == pr.url then
+                if pane_action == "" then
+                    -- Existing windows from before action metadata use these names and markers.
+                    if name:match(" %[reviewing%]$") or name:match(" %[done%]$") then pane_action = "review"
+                    elseif response_url == pr.url then pane_action = "respond"
+                    else pane_action = "conflicts" end
+                end
+                if pane_action == action then
+                    tmux({ "switch-client", "-t", pane }, function() opening = false end)
                     return
                 end
-                tmux({ "set-option", "-p", "-t", pane, "@pr_attention_url", pr.url }, function()
-                    if not conflicts then notify(label(pr) .. " review started.") end
-                    focus_codex(window, pane)
-                end)
-            end)
-        end, conflicts)
+            end
+        end
+        if session then
+            prepare(session)
+        else
+            opening = false
+            notify("Cannot identify the current tmux session.", vim.log.levels.ERROR)
+        end
     end)
 end
 
@@ -628,7 +830,7 @@ function M.open()
         vim.api.nvim_create_autocmd("BufWinLeave", { buffer = board, callback = function() board_window(true) end })
         vim.api.nvim_create_autocmd({ "CursorMoved", "BufEnter" }, { buffer = board, callback = show_details })
         local actions = {
-            o = function()
+            ["<CR>"] = function()
                 local pr = selected()
                 if pr then
                     feedback("Opening " .. label(pr) .. " in Octo...")
@@ -646,23 +848,25 @@ function M.open()
                 render()
                 feedback("Cleared the local checkpoint for " .. label(pr) .. ".")
             end,
-            r = M.refresh,
+            ["<C-r>"] = M.refresh,
             a = function()
                 show_all = not show_all
                 render()
                 feedback(show_all and "Showing all PRs." or "Showing PRs that need attention.")
             end,
-            D = changes, w = function() open_worktree(selected()) end,
-            R = function() start_codex(false) end, F = function() start_codex(true) end,
+            D = changes, ["<localleader>po"] = open_pr_editor,
+            R = function() start_codex("review") end,
+            F = function() start_codex("conflicts") end,
+            A = function() start_codex("respond") end,
             ["?"] = show_keys,
-            b = function()
+            ["<C-b>"] = function()
                 local pr = selected()
                 if not pr then return end
                 local process, err = vim.ui.open(pr.url)
                 if not process then notify(tostring(err), vim.log.levels.ERROR); return end
                 feedback("Asked the browser to open " .. label(pr) .. ".")
             end,
-            q = function() vim.cmd("enew"); feedback("Closed PR attention.") end,
+            ["<C-c>"] = function() vim.cmd("enew"); feedback("Closed PR attention.") end,
         }
         for key, action in pairs(actions) do
             vim.keymap.set("n", key, action, { buffer = board, silent = true, desc = "PR attention: " .. key })

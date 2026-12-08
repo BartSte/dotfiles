@@ -32,19 +32,87 @@ function M.fingerprint(pr)
     -- updatedAt is an activity signal, not proof of a reply needing a response.
     return vim.fn.sha256(canonical({ head = pr.headRefOid, activity = pr.updatedAt, decision = pr.reviewDecision,
         mergeable = pr.mergeable, merge_state = pr.mergeStateStatus, draft = pr.isDraft, checks = pr.commits,
-        reviews = pr.reviews, comments = pr.comments, requests = pr.timelineItems, categories = pr.inbox_categories }))
+        reviews = pr.reviews, comments = pr.comments, requests = pr.timelineItems, categories = pr.inbox_categories,
+        pending_reviews = pr.reviewRequests, latest_reviews = pr.latestReviews,
+        opinionated_reviews = pr.latestOpinionatedReviews }))
+end
+
+local function connection_nodes(connection)
+    if type(connection) ~= "table" or type(connection.nodes) ~= "table" then return {}, false end
+    return connection.nodes, type(connection.pageInfo) == "table" and connection.pageInfo.hasNextPage == false
+end
+
+local function requested_reviewer(request)
+    local reviewer = type(request) == "table" and request.requestedReviewer
+    if type(reviewer) ~= "table" then return nil end
+    if type(reviewer.login) == "string" then return reviewer.login end
+    if type(reviewer.slug) == "string" and type(reviewer.organization) == "table"
+        and type(reviewer.organization.login) == "string" then
+        return reviewer.organization.login .. "/" .. reviewer.slug
+    end
+end
+
+function M.review_requests(pr, login)
+    if pr.isDraft or type(pr.author) ~= "table" or pr.author.login ~= login then return nil end
+    local requests, complete_requests = connection_nodes(pr.reviewRequests)
+    local reviews, complete_reviews = connection_nodes(pr.latestReviews)
+    local opinionated, complete_opinionated = connection_nodes(pr.latestOpinionatedReviews)
+    local result = { waiting = {}, address = {}, rerequest = {} }
+    local waiting = {}
+    for _, request in ipairs(requests) do
+        local reviewer = requested_reviewer(request)
+        if reviewer then waiting[reviewer] = true else complete_requests = false end
+    end
+    result.waiting = vim.tbl_keys(waiting)
+    table.sort(result.waiting)
+    result.incomplete = not (complete_requests and complete_reviews and complete_opinionated)
+
+    local latest = {}
+    local function remember(items, opinion)
+        for _, review in ipairs(items) do
+            local author = type(review) == "table" and review.author
+            if type(author) == "table" and type(author.login) == "string" and author.login ~= login
+                and (author.__typename == "User" or author.__typename == nil) then
+                local previous = latest[author.login]
+                -- A follow-up comment can leave an earlier change request in force.
+                if not opinion or not previous
+                    or (previous.state == "COMMENTED" and review.state == "CHANGES_REQUESTED") then
+                    latest[author.login] = review
+                end
+            end
+        end
+    end
+    remember(reviews, false)
+    remember(opinionated, true)
+    for reviewer, review in pairs(latest) do
+        local commit = type(review.commit) == "table" and review.commit.oid
+        if review.state == "CHANGES_REQUESTED" and commit and commit == pr.headRefOid and not waiting[reviewer] then
+            result.address[#result.address + 1] = reviewer
+        elseif not result.incomplete and not waiting[reviewer] and commit and commit ~= pr.headRefOid
+            and (review.state == "CHANGES_REQUESTED"
+                or (review.state == "COMMENTED" and pr.reviewDecision ~= "APPROVED")
+                or ((review.state == "APPROVED" or review.state == "DISMISSED")
+                    and pr.reviewDecision == "REVIEW_REQUIRED")) then
+            result.rerequest[#result.rerequest + 1] = reviewer
+        end
+    end
+    table.sort(result.address)
+    table.sort(result.rerequest)
+    result.request = not result.incomplete and pr.reviewDecision == "REVIEW_REQUIRED"
+        and #result.waiting == 0 and #result.address == 0 and #result.rerequest == 0
+    return result
 end
 
 function M.baseline(pr, login, checkpoint)
     local review = M.last_review(pr, login)
     if checkpoint and checkpoint.baseline_head
         and (not review or checkpoint.baseline_at >= review.submittedAt) then
-        return checkpoint.baseline_head, "local checkpoint"
+        return checkpoint.baseline_head, "local checkpoint", checkpoint.baseline_at
     end
-    return review and review.commit.oid or nil, "submitted review"
+    return review and review.commit.oid or nil, "submitted review", review and review.submittedAt
 end
 
-function M.describe(pr, login, checkpoint, now)
+function M.describe(pr, login, checkpoint, now, review_requests)
     local categories = pr.inbox_categories or {}
     local own = present(pr.author) and pr.author.login == login
     local group = own and 4 or vim.tbl_contains(categories, "review") and 1
@@ -58,9 +126,13 @@ function M.describe(pr, login, checkpoint, now)
         end
     end
     if own then
+        review_requests = review_requests or M.review_requests(pr, login)
         local category, reason = require("helpers.pr_inbox_state").classify(pr)
         if category == "ready" then reason = "Merge candidate: inspect requirements" end
         if category ~= "action" and category ~= "ready" then
+            if review_requests and (review_requests.request or #review_requests.rerequest > 0) then
+                return group, "ACTION", "Review request needs attention", false
+            end
             if checkpoint and not unchanged then
                 return group, "ACTIVITY", "Activity or checks changed since your checkpoint: inspect context", false
             end

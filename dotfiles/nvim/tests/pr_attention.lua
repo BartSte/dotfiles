@@ -53,6 +53,46 @@ item.comments.nodes = {}
 item.reviews.nodes = { { author = { login = "reviewer" }, state = "COMMENTED", submittedAt = "2026-11-06T11:00:00Z" } }
 assert(select(2, memory.describe(item, "bart")) == "ACTIVITY", "COMMENTED reviews need inspection without CHANGES_REQUESTED")
 
+local function connection(nodes)
+    return { nodes = nodes or {}, pageInfo = { hasNextPage = false } }
+end
+local authored = pr()
+authored.author.login = "bart"
+authored.reviewDecision = "REVIEW_REQUIRED"
+authored.reviewRequests, authored.latestReviews, authored.latestOpinionatedReviews = connection(), connection(), connection()
+assert(memory.review_requests(authored, "bart").request, "A required review with no pending request must need a request")
+assert(select(2, memory.describe(authored, "bart")) == "ACTION")
+local function review(reviewer, state, current)
+    return { author = { login = reviewer }, state = state,
+        commit = { oid = current and authored.headRefOid or string.rep("a", 40) } }
+end
+authored.latestReviews = connection({
+    review("waiting", "CHANGES_REQUESTED", false),
+    review("respond", "COMMENTED", true),
+    review("rerequest", "CHANGES_REQUESTED", false),
+    review("valid-approval", "APPROVED", true),
+})
+authored.latestOpinionatedReviews = connection({ review("respond", "CHANGES_REQUESTED", true) })
+authored.reviewRequests = connection({ { requestedReviewer = { login = "waiting" } },
+    { requestedReviewer = { slug = "team", organization = { login = "example" } } } })
+local status = memory.review_requests(authored, "bart")
+assert(vim.deep_equal(status.waiting, { "example/team", "waiting" })
+    and vim.deep_equal(status.rerequest, { "rerequest" }) and vim.deep_equal(status.address, { "respond" })
+    and not status.request and not status.incomplete, "Pending, old-head, and current-head decisions must stay distinct")
+local before_request = memory.fingerprint(authored)
+table.insert(authored.reviewRequests.nodes, { requestedReviewer = { login = "rerequest" } })
+assert(#memory.review_requests(authored, "bart").rerequest == 0
+    and memory.fingerprint(authored) ~= before_request, "A pending re-request must clear the reminder and invalidate a checkpoint")
+table.remove(authored.reviewRequests.nodes)
+authored.reviewRequests.pageInfo.hasNextPage = true
+status = memory.review_requests(authored, "bart")
+assert(status.incomplete and #status.waiting == 2 and #status.rerequest == 0 and not status.request,
+    "Incomplete request data must preserve known pending requests and suppress guesses")
+authored.reviewRequests.pageInfo.hasNextPage = false
+authored.isDraft = true
+assert(not memory.review_requests(authored, "bart"), "Drafts must not prompt for review requests")
+authored.isDraft = false
+
 -- Exercise the board through its real buffer mappings, with synthetic read-only discovery.
 local callbacks, on_error
 local notifications, actual_notify = {}, vim.notify
@@ -102,7 +142,8 @@ assert(content():find("0 to inspect", 1, true), "Checking a snapshot completes i
 action("a")
 assert(content():find("", 1, true), "Checked items remain inspectable with their status icon")
 assert(notifications[#notifications].message == "Showing all PRs.", "The filter key must acknowledge the new state")
-vim.cmd("enew")
+action("<C-C>")
+assert(vim.api.nvim_get_current_buf() ~= buffer, "The close shortcut must leave the queue")
 board.open()
 assert(notifications[#notifications].message == "Refreshing PR queue...", "Returning must start a refresh")
 assert(not content():find("refreshing", 1, true), "Refresh progress must not alter the board")
@@ -112,8 +153,17 @@ package.loaded["octo.utils"] = { get_pull_request = function(number, repository)
     opened = repository .. "#" .. number
 end }
 assert(vim.fn.search("project#42", "cw") > 0, "The previous PR row must be visible on return")
-action("o")
+action("<CR>")
 assert(opened == "example/project#42", "The displayed PR must open while the refresh is pending")
+local open_in_browser = vim.ui.open
+local opened_url
+vim.ui.open = function(url)
+    opened_url = url
+    return {}
+end
+action("<C-B>")
+vim.ui.open = open_in_browser
+assert(opened_url == item.url, "The browser shortcut must open the selected PR URL")
 on_error("Synthetic network failure")
 assert(content() == previous_content, "A failed refresh must preserve the previous board")
 local failed_notice = notifications[#notifications]
@@ -124,26 +174,72 @@ assert(failed_notice.message:find("Synthetic network failure", 1, true)
 
 -- A changed head must produce a terminal comparison against the saved assessment.
 item.headRefOid = string.rep("c", 40)
-board.refresh()
+action("<C-R>")
 callbacks({ host = "github.com", login = "bart", updated_at = os.time(), prs = { item }, coverage = {} })
 for line, text in ipairs(vim.api.nvim_buf_get_lines(buffer, 0, -1, false)) do
     if text:find("project#42", 1, true) then vim.api.nvim_win_set_cursor(0, { line, 0 }); break end
 end
 local actual_system = vim.system
 package.loaded["octo.config"] = { values = { gh_cmd = "gh" } }
-local compared
+local compared, fail_reviews
+local function changes_content()
+    return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+end
 vim.system = function(argv, _, callback)
-    compared = argv
-    callback({ code = 0, stdout = vim.json.encode({ status = "ahead", files = {
-        { filename = "example.lua", patch = "@@ -1 +1 @@\n-old\n+new" },
-    } }) })
+    local endpoint = argv[#argv]
+    local data
+    local function comment(body, timestamp, login)
+        return { body = body, updated_at = timestamp, user = { login = login or "colleague" }, html_url = item.url }
+    end
+    if endpoint:find("/compare/", 1, true) then
+        compared = argv
+        data = { status = "ahead", files = { { filename = "example.lua", patch = "@@ -1 +1 @@\n-old\n+new" } } }
+    elseif endpoint:find("/issues/", 1, true) then
+        assert(vim.tbl_contains(argv, "--paginate") and vim.tbl_contains(argv, "--slurp"))
+        data = { { comment("Older comment", "2000-01-01T00:00:00Z") },
+            { comment("New PR comment", "2099-01-01T00:00:00Z"), comment("Own reply", "2099-01-01T00:00:00Z", "bart") } }
+    elseif endpoint:match("/reviews$") then
+        if fail_reviews then
+            callback({ code = 1, stderr = "Synthetic reviews failure" })
+            return
+        end
+        data = { { { body = "New review summary", submitted_at = "2099-01-02T00:00:00Z",
+            state = "CHANGES_REQUESTED", user = { login = "reviewer" }, html_url = item.url },
+            { body = "Draft review", submitted_at = "2099-01-02T00:00:00Z", state = "PENDING" } } }
+    else
+        local inline = comment("New inline comment", "2099-01-03T00:00:00Z")
+        inline.path = "example.lua"
+        data = { { inline } }
+    end
+    callback({ code = 0, stdout = vim.json.encode(data) })
 end
 action("D")
 assert(notifications[#notifications].message:find("Loading changes", 1, true),
     "The changes key must acknowledge the request before the asynchronous result")
-assert(vim.wait(100, function() return vim.bo.filetype == "diff" end))
+assert(vim.wait(100, function() return vim.bo.filetype == "markdown" end))
 assert(compared[#compared]:find(string.rep("b", 40) .. "..." .. string.rep("c", 40), 1, true))
-assert(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"):find("+new", 1, true))
+local changes_text = changes_content()
+assert(changes_text:find("+new", 1, true))
+assert(changes_text:find("New PR comment", 1, true) and changes_text:find("New review summary", 1, true)
+    and changes_text:find("New inline comment", 1, true), "D must show comments, review summaries, and inline feedback")
+assert(not changes_text:find("Older comment", 1, true) and not changes_text:find("Own reply", 1, true)
+    and not changes_text:find("Draft review", 1, true), "D must show only new feedback from others")
+vim.cmd("close")
+item.headRefOid = string.rep("b", 40)
+compared = nil
+action("D")
+assert(vim.wait(100, function() return vim.bo.filetype == "markdown" end))
+changes_text = changes_content()
+assert(not compared and changes_text:find("New inline comment", 1, true)
+    and changes_text:find("The PR head matches", 1, true), "D must show feedback on the same head without a compare request")
+vim.cmd("close")
+fail_reviews = true
+action("D")
+assert(vim.wait(100, function() return vim.bo.filetype == "markdown" end))
+changes_text = changes_content()
+assert(changes_text:find("New inline comment", 1, true) and changes_text:find("New PR comment", 1, true)
+    and changes_text:find("## Unavailable\n\n- reviews", 1, true), "D must preserve partial results and report missing sources")
+vim.cmd("close")
 vim.system = actual_system
 vim.notify = actual_notify
 
@@ -199,6 +295,20 @@ for _, line in ipairs(positions) do
         assert(text:find("Last activity unavailable", 1, true), "Missing activity must be explicit in the details")
     end
 end
+
+board.refresh()
+callbacks({ host = "github.com", login = "bart", updated_at = os.time(), prs = { authored }, coverage = {} })
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buffer })
+local request_details = vim.inspect(details())
+assert(request_details:find("Consider re-requesting @rerequest", 1, true), "Re-request reminder must display without selection")
+for line, text in ipairs(vim.api.nvim_buf_get_lines(buffer, 0, -1, false)) do
+    if text:find("project#42", 1, true) then vim.api.nvim_win_set_cursor(0, { line, 0 }); break end
+end
+vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buffer })
+request_details = vim.inspect(details())
+assert(request_details:find("Waiting on @waiting", 1, true) and request_details:find("Address feedback from @respond", 1, true),
+    "Selecting an authored PR must show pending reviewers and current-head feedback")
 
 vim.fn.delete(temporary, "rf")
 print("PASS: review baselines, activity, deterministic fingerprints, account isolation, deferrals, persistence, and board actions")
