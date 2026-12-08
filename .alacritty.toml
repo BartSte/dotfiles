@@ -1,12 +1,16 @@
 [general]
-import = ["~/dotfiles-linux/alacritty/alacritty.toml", "~/dotfiles-windows/alacritty/alacritty.toml"]
+import = ["~/dotfiles-windows/alacritty/alacritty.toml"]
 live_config_reload = true
 
 [scrolling]
 history = 100000
 
 [colors.primary]
-background = '#000000'
+background = '#181616'
+foreground = '#c5c9c5'
+
+[window]
+padding = { x = 0, y = 0 }
 
 [[keyboard.bindings]]
 action = "ReceiveChar"
@@ -28,16 +32,11 @@ key = "Space"
 mods = "Control"
 
 [[keyboard.bindings]]
-chars = "\u001B[21;2~"
-key = "Tab"
-mods = "Control"
-
-[[keyboard.bindings]]
-chars = "\u001B[22;2~"
-key = "Tab"
-mods = "Control|Shift"
-
-[[keyboard.bindings]]
 key = "Enter"
 mods = "Alt"
 chars = "\u000a"
+
+[[keyboard.bindings]]
+key = "Enter"
+mods = "Control"
+chars = "\u001B[13;5u"
