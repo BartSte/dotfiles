@@ -93,6 +93,22 @@ authored.isDraft = true
 assert(not memory.review_requests(authored, "bart"), "Drafts must not prompt for review requests")
 authored.isDraft = false
 
+local approvals = pr()
+local previous_fingerprint = memory.fingerprint(approvals)
+approvals.latestOpinionatedReviews = connection({ review("alice", "APPROVED", true) })
+approvals.reviewRequests = connection({ { requestedReviewer = { login = "ben" } } })
+assert(memory.approval_summary(approvals) == "1/2")
+assert(memory.fingerprint(approvals) == previous_fingerprint, "Approval labels must preserve existing checkpoints")
+table.insert(approvals.latestOpinionatedReviews.nodes, review("ben", "APPROVED", true))
+assert(memory.approval_summary(approvals) == "1/2", "A re-requested reviewer still has a pending review")
+approvals.reviewRequests = connection()
+assert(select(2, memory.approval_summary(approvals)), "Both reviewers have approved")
+assert(memory.approval_summary(approvals) == "2/2")
+approvals.reviewRequests.nodes = { { requestedReviewer = { slug = "team", organization = { login = "example" } } } }
+assert(memory.approval_summary(approvals) == "2 · team review pending")
+approvals.reviewRequests.pageInfo.hasNextPage = true
+assert(memory.approval_summary(approvals) == "2 · incomplete", "Incomplete data cannot establish an approval ratio")
+
 -- Exercise the board through its real buffer mappings, with synthetic read-only discovery.
 local callbacks, on_error
 local notifications, actual_notify = {}, vim.notify
@@ -240,6 +256,41 @@ changes_text = changes_content()
 assert(changes_text:find("New inline comment", 1, true) and changes_text:find("New PR comment", 1, true)
     and changes_text:find("## Unavailable\n\n- reviews", 1, true), "D must preserve partial results and report missing sources")
 vim.cmd("close")
+
+local actual_confirm = vim.fn.confirm
+local decision, prompt, merge_argv, finish_merge = 2
+vim.fn.confirm = function(message, _, default)
+    assert(default == 2, "Merge confirmation must default to No")
+    prompt = message
+    return decision
+end
+package.loaded["octo.config"].values.default_merge_method = "squash"
+vim.system = function(argv, _, callback)
+    merge_argv, finish_merge = argv, callback
+end
+assert(vim.fn.search("project#42", "cw") > 0)
+action("m")
+assert(prompt:find("example/project#42", 1, true) and not merge_argv, "Canceling must skip the merge")
+decision = 1
+item.isDraft = true
+action("M")
+assert(not merge_argv and notifications[#notifications].level == vim.log.levels.WARN, "Drafts cannot be merged")
+item.isDraft = false
+action("m")
+assert(vim.deep_equal(merge_argv, { "gh", "pr", "merge", item.url, "--squash", "--match-head-commit", item.headRefOid }))
+action("M")
+assert(merge_argv[#merge_argv] == item.headRefOid, "A second merge must wait for the first to finish")
+finish_merge({ code = 1, stderr = "Head commit changed" })
+assert(vim.wait(100, function() return notifications[#notifications].message == "Head commit changed" end))
+action("M")
+assert(vim.deep_equal(merge_argv,
+    { "gh", "pr", "merge", item.url, "--squash", "--match-head-commit", item.headRefOid, "--auto" }))
+local previous_collect = callbacks
+finish_merge({ code = 0, stderr = "Auto-merge enabled" })
+assert(vim.wait(100, function() return callbacks ~= previous_collect end), "A successful merge must refresh the queue")
+assert(notifications[#notifications - 1].message == "Auto-merge enabled")
+callbacks({ host = "github.com", login = "bart", updated_at = os.time(), prs = { item }, coverage = {} })
+vim.fn.confirm = actual_confirm
 vim.system = actual_system
 vim.notify = actual_notify
 
@@ -248,7 +299,10 @@ vim.api.nvim_set_current_buf(buffer)
 local second = pr()
 second.url, second.number, second.reviews = "https://github.com/example/project/pull/43", 43, { nodes = {} }
 second.updatedAt = vim.NIL
+second.isDraft = true
 item.baseRefName, item.reviewDecision = "develop", "APPROVED"
+item.latestOpinionatedReviews = connection({ review("alice", "APPROVED", true) })
+item.reviewRequests = connection({ { requestedReviewer = { login = "ben" } } })
 item.commits = { nodes = { { commit = { statusCheckRollup = { state = "SUCCESS" } } } } }
 second.commits = { nodes = { { commit = { statusCheckRollup = vim.NIL } } } }
 board.refresh()
@@ -259,6 +313,9 @@ local function details()
 end
 local positions = {}
 local board_lines = vim.api.nvim_buf_get_lines(buffer, 0, -1, false)
+assert(content():find("✓ 1/2", 1, true), "The approval count must be visible without selection")
+assert(content():find("", 1, true) and not content():find("[Draft]", 1, true),
+    "A colleague's draft must show an icon without selection")
 for line, value in ipairs(board_lines) do
     if value:find("project#42", 1, true) then
         positions[1] = line
@@ -277,7 +334,8 @@ for _, line in ipairs(positions) do
     vim.api.nvim_win_set_cursor(0, { line, 0 })
     vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buffer })
     local marks = details()
-    local wrapped_title = (board_lines[line + 1] or ""):match("^%s+Example$")
+    local next_line = board_lines[line + 1] or ""
+    local wrapped_title = next_line:match("^%s+.*Example$") and not next_line:find("project#", 1, true)
     local detail_row = wrapped_title and line or line - 1
     assert(#marks == 1 and marks[1][2] == detail_row, "Only the selected PR must show ordinary details")
     assert(content() == stable_content and vim.api.nvim_win_get_cursor(0)[1] == line,
@@ -285,7 +343,7 @@ for _, line in ipairs(positions) do
     local text = vim.inspect(marks[1][4].virt_lines)
     if line == positions[1] then
         assert(text:find("@colleague", 1, true) and text:find("develop", 1, true)
-            and text:find("CI passed", 1, true) and text:find("approved", 1, true),
+            and text:find("CI passed", 1, true) and text:find("✓", 1, true),
             "Selected details must show the author, base branch, CI result, and review state")
         assert(text:find("Last activity 2026-11-06 10:00:00 UTC", 1, true),
             "Selected details must show the full GitHub activity timestamp")

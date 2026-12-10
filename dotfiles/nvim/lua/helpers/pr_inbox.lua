@@ -69,7 +69,7 @@ local search_fields = [[
         timelineItems(last: 1, itemTypes: [REVIEW_REQUESTED_EVENT]) {
           nodes { ... on ReviewRequestedEvent { id createdAt } }
         }
-        reviewRequests(first: 30) @include(if: $authored) {
+        reviewRequests(first: 30) {
           nodes {
             requestedReviewer {
               ... on User { login }
@@ -84,7 +84,7 @@ local search_fields = [[
           nodes { author { login __typename } state commit { oid } }
           pageInfo { hasNextPage }
         }
-        latestOpinionatedReviews(first: 30) @include(if: $authored) {
+        latestOpinionatedReviews(first: 30) {
           nodes { author { login __typename } state commit { oid } }
           pageInfo { hasNextPage }
         }

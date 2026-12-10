@@ -130,7 +130,7 @@ local ok, err = xpcall(function()
     local function close_codex(pane)
         run_tmux("kill-window", "-t", pane)
     end
-    for _, key in ipairs({ "c", "C", "m", "M" }) do assert(not mapping(key), "Old Codex action remains: " .. key) end
+    for _, key in ipairs({ "c", "C" }) do assert(not mapping(key), "Old Codex action remains: " .. key) end
     select_pr()
     vim.env.TMUX = nil
     action("R")

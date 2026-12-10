@@ -33,8 +33,9 @@ function M.fingerprint(pr)
     return vim.fn.sha256(canonical({ head = pr.headRefOid, activity = pr.updatedAt, decision = pr.reviewDecision,
         mergeable = pr.mergeable, merge_state = pr.mergeStateStatus, draft = pr.isDraft, checks = pr.commits,
         reviews = pr.reviews, comments = pr.comments, requests = pr.timelineItems, categories = pr.inbox_categories,
-        pending_reviews = pr.reviewRequests, latest_reviews = pr.latestReviews,
-        opinionated_reviews = pr.latestOpinionatedReviews }))
+        -- Only authored PRs include these connections in existing checkpoints.
+        pending_reviews = pr.latestReviews and pr.reviewRequests, latest_reviews = pr.latestReviews,
+        opinionated_reviews = pr.latestReviews and pr.latestOpinionatedReviews }))
 end
 
 local function connection_nodes(connection)
@@ -48,8 +49,49 @@ local function requested_reviewer(request)
     if type(reviewer.login) == "string" then return reviewer.login end
     if type(reviewer.slug) == "string" and type(reviewer.organization) == "table"
         and type(reviewer.organization.login) == "string" then
-        return reviewer.organization.login .. "/" .. reviewer.slug
+        return reviewer.organization.login .. "/" .. reviewer.slug, true
     end
+end
+
+function M.approval_summary(pr)
+    if not present(pr.reviewRequests) and not present(pr.latestOpinionatedReviews) then return nil end
+    local requests, complete_requests = connection_nodes(pr.reviewRequests)
+    local reviews, complete_reviews = connection_nodes(pr.latestOpinionatedReviews)
+    local reviewers, teams = {}, {}
+    local author = type(pr.author) == "table" and pr.author.login
+    for _, review in ipairs(reviews) do
+        if type(review) == "table"
+            and (review.state == "APPROVED" or review.state == "CHANGES_REQUESTED" or review.state == "DISMISSED") then
+            local reviewer = review.author
+            if type(reviewer) ~= "table" or type(reviewer.login) ~= "string" then
+                complete_reviews = false
+            elseif reviewer.login ~= author then
+                reviewers[reviewer.login] = review.state == "APPROVED"
+            end
+        end
+    end
+    for _, request in ipairs(requests) do
+        local reviewer, team = requested_reviewer(request)
+        if team then
+            teams[reviewer] = true
+        elseif reviewer and reviewer ~= author then
+            reviewers[reviewer] = false
+        elseif not reviewer then
+            complete_requests = false
+        end
+    end
+    local approved = 0
+    for _, accepted in pairs(reviewers) do
+        if accepted then approved = approved + 1 end
+    end
+    local total = vim.tbl_count(reviewers)
+    if not (complete_requests and complete_reviews) then
+        return ("%d · incomplete"):format(approved), false
+    end
+    if next(teams) then
+        return ("%d · team review pending"):format(approved), false
+    end
+    if total > 0 then return ("%d/%d"):format(approved, total), approved == total end
 end
 
 function M.review_requests(pr, login)

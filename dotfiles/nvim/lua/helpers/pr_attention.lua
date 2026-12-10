@@ -4,6 +4,8 @@ local board, snapshot, rows, checkpoints = nil, nil, {}, {}
 local show_all, loading, generation = false, false, 0
 local context_directory
 local opening = false
+local merging = {}
+local approval_icon = "✓"
 local groups = { "Requested reviews", "Team requests", "Review follow-ups", "Your PRs" }
 local namespace = vim.api.nvim_create_namespace("PrAttention")
 local detail_namespace = vim.api.nvim_create_namespace("PrAttentionDetails")
@@ -159,7 +161,7 @@ local function pr_context(pr, login, indent, width, activity)
         PENDING = { " CI pending", "DiagnosticWarn" }, EXPECTED = { " CI expected", "DiagnosticWarn" } }
     local check = check_labels[checks]
     if check then append(check[1], check[2]) else append("CI not reported") end
-    local review_labels = { APPROVED = { " approved", "DiagnosticHint" },
+    local review_labels = { APPROVED = { approval_icon, "DiagnosticHint" },
         CHANGES_REQUESTED = { " changes requested", "DiagnosticWarn" }, REVIEW_REQUIRED = { " review required", "DiagnosticWarn" } }
     local review = review_labels[pr.reviewDecision]
     if review then append(review[1], review[2]) end
@@ -261,6 +263,15 @@ local function render()
                 local activity_date, activity = pr_activity(pr.updatedAt)
                 local indent = margin .. string.rep(" ", 4)
                 local title = (pr.title or ""):gsub("%c", " ")
+                local title_parts = {}
+                if pr.isDraft == true and item.status ~= "DRAFT" then
+                    title_parts[#title_parts + 1] = { status_icons.DRAFT .. "  ", "PrAttentionMuted" }
+                end
+                local approval, all_approved = memory.approval_summary(pr)
+                if approval then
+                    title_parts[#title_parts + 1] = { approval_icon .. " " .. approval .. "  ",
+                        all_approved and "DiagnosticHint" or "PrAttentionMuted" }
+                end
                 local details = { { margin }, { pad(status_icons[item.status] or "?", 2), "PrAttentionStatus" .. item.status:gsub("%W", "") },
                     { "  " }, { pad(item.label, pr_width), "PrAttentionRepo" }, { "  " },
                     { pad(activity_date, 10), "PrAttentionMuted" }, { "  " },
@@ -268,6 +279,7 @@ local function render()
                     { pad(item.removed, removed_width, true), "PrAttentionRemoved" } }
                 local title_space = width - 3
                 for _, part in ipairs(details) do title_space = title_space - vim.fn.strdisplaywidth(part[1]) end
+                for _, part in ipairs(title_parts) do title_space = title_space - vim.fn.strdisplaywidth(part[1]) end
                 if title_space >= 18 then
                     if vim.fn.strdisplaywidth(title) > title_space then
                         local length = vim.fn.strchars(title)
@@ -277,11 +289,15 @@ local function render()
                         until vim.fn.strdisplaywidth(title) <= title_space - 1
                         title = title .. "…"
                     end
-                    details[#details + 1] = { "  " .. title, "PrAttentionTitle" }
+                    details[#details + 1] = { "  " }
+                    vim.list_extend(details, title_parts)
+                    details[#details + 1] = { title, "PrAttentionTitle" }
                     segments(details, pr)
                 else
                     segments(details, pr)
-                    segments({ { indent }, { title, "PrAttentionTitle" } }, pr)
+                    table.insert(title_parts, 1, { indent })
+                    title_parts[#title_parts + 1] = { title, "PrAttentionTitle" }
+                    segments(title_parts, pr)
                 end
                 local reason = item.reason:gsub("%c", " ")
                 local parts = { { indent }, { item.status, "PrAttentionStatus" .. item.status:gsub("%W", "") },
@@ -295,7 +311,7 @@ local function render()
         add("")
         add(margin .. string.rep("─", math.max(1, math.min(width - 2 * #margin, 72))), "PrAttentionRule")
         controls({ { "<CR>", "open" }, { "R", "review" }, { "F", "conflicts" }, { "A", "respond" },
-            { "<C-r>", "refresh" }, { "?", "keys" } })
+            { "m", "merge" }, { "M", "auto-merge" }, { "<C-r>", "refresh" }, { "?", "keys" } })
         if show_all then add(margin .. "Showing all PRs · a to hide quiet items", "PrAttentionMuted") end
     else
         add("  No PR snapshot available.", "PrAttentionMuted")
@@ -350,12 +366,14 @@ local function show_keys()
     scratch("keys", {
         "# PR attention", "", "Status", "    New PR", "    Updated code", "    New activity",
         "    Action required", "    Checked locally", "  󰒲  Deferred", "    Waiting for others",
-        "    Previously reviewed", "    Merge candidate", "    Draft", "",
+        "    Previously reviewed", "    Merge candidate", "  " .. status_icons.DRAFT .. "  Draft",
+        "  " .. approval_icon .. "  Approved (with reviewer count when available)", "",
         "Open", "  <CR>  Open in Octo", "  <C-b>  Open in the browser",
         "  D  Code changes and feedback since the last assessment", "  <localleader>po  Open the PR worktree editor",
         "", "Codex", "  R  Review the PR and add findings to a pending review automatically",
         "  F  Rebase and resolve your PR conflicts; commit everything and stop before pushing",
         "  A  Assess feedback in a dedicated PR session",
+        "", "Merge", "  m  Merge the selected PR", "  M  Enable auto-merge for the selected PR",
         "", "Queue", "  d  Mark this snapshot checked", "  s  Defer until tomorrow", "  u  Undo the local checkpoint",
         "  a  Show or hide quiet PRs", "  <C-r>  Refresh", "  <C-c>  Close", "", "Press <C-c> to return.",
     })
@@ -385,10 +403,47 @@ local function command(arguments, callback, on_error)
     vim.system(argv, { cwd = context_directory, env = config.gh_env, text = true, timeout = 30000 },
         vim.schedule_wrap(function(result)
             if result.code ~= 0 then
-                notify(vim.trim(result.stderr or "GitHub request failed"), vim.log.levels.ERROR)
+                local message = vim.trim(result.stderr or "")
+                notify(message ~= "" and message or "GitHub request failed.", vim.log.levels.ERROR)
                 if on_error then on_error() end
-            else callback(result.stdout) end
+            else callback(result.stdout, result.stderr) end
         end))
+end
+
+local function merge_pr(auto)
+    local pr = selected()
+    if not pr then return end
+    if pr.isDraft == true then
+        notify("Mark " .. label(pr) .. " ready for review before merging.", vim.log.levels.WARN)
+        return
+    end
+    local head = pr.headRefOid
+    if type(head) ~= "string" or head == "" then
+        notify("Refresh the queue to get the current commit for " .. label(pr) .. ".", vim.log.levels.WARN)
+        return
+    end
+    if merging[pr.url] then
+        feedback("A merge request for " .. label(pr) .. " is already in progress.")
+        return
+    end
+
+    local method = require("octo.config").values.default_merge_method
+    local action = auto and "Enable auto-merge for " or "Merge "
+    local target = type(pr.baseRefName) == "string" and " into " .. pr.baseRefName or ""
+    local question = action .. label(pr) .. target .. " (" .. method .. ")?"
+    if auto then question = question .. "\nGitHub can merge immediately if all requirements are met." end
+    if vim.fn.confirm(question, "&Yes\n&No", 2) ~= 1 then return end
+
+    local argv = { "pr", "merge", pr.url, "--" .. method, "--match-head-commit", head }
+    if auto then argv[#argv + 1] = "--auto" end
+    merging[pr.url] = true
+    local function done() merging[pr.url] = nil end
+    command(argv, function(stdout, stderr)
+        done()
+        local message = vim.trim((stdout or "") .. "\n" .. (stderr or ""))
+        notify(message ~= "" and message or "GitHub accepted the merge request for " .. label(pr) .. ".")
+        M.refresh(true)
+    end, done)
 end
 
 local function append_comparison(lines, comparison, baseline, head)
@@ -793,8 +848,8 @@ local function start_codex(action)
     end)
 end
 
-function M.refresh()
-    if loading then feedback("A queue refresh is already in progress."); return end
+function M.refresh(force)
+    if loading and not force then feedback("A queue refresh is already in progress."); return end
     loading = true
     generation = generation + 1
     local request = generation
@@ -858,6 +913,8 @@ function M.open()
             R = function() start_codex("review") end,
             F = function() start_codex("conflicts") end,
             A = function() start_codex("respond") end,
+            m = function() merge_pr(false) end,
+            M = function() merge_pr(true) end,
             ["?"] = show_keys,
             ["<C-b>"] = function()
                 local pr = selected()

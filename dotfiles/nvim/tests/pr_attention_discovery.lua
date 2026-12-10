@@ -31,9 +31,10 @@ assert(requests[4].variables.search:find("reviewed%-by:@me"))
 assert(requests[1].variables.search:find("%-author:@me"))
 assert(requests[2].variables.authored and not requests[1].variables.authored
     and not requests[3].variables.authored and not requests[4].variables.authored,
-    "Only authored PR discovery must fetch reviewer status")
-assert(requests[2].query:find("reviewRequests", 1, true) and requests[2].query:find("latestReviews", 1, true)
-    and requests[2].query:find("latestOpinionatedReviews", 1, true))
+    "Only authored PR discovery needs latest reviews for review reminders")
+assert(requests[1].query:find("reviewRequests(first: 30) {", 1, true)
+    and requests[1].query:find("latestOpinionatedReviews(first: 30) {", 1, true),
+    "All PR sources must fetch the approval and request data")
 respond(1, { item(1) }, true)
 respond(2, { item(2, "bart") })
 respond(3, { item(1) })
