@@ -1,5 +1,15 @@
 local M = {}
 
+M.titles = {
+    review = "Needs your review",
+    team = "Needs your teams' review",
+    drafts = "Your drafts",
+    waiting = "Waiting for review or checks",
+    action = "Needs action",
+    ready = "Ready to merge",
+    merging = "Merging",
+}
+
 local function present(value)
     return value ~= nil and value ~= vim.NIL
 end
@@ -11,6 +21,9 @@ end
 function M.classify(pr)
     if pr.isDraft then
         return "drafts", "Draft"
+    end
+    if pr.isInMergeQueue == true then
+        return "merging", "In merge queue"
     end
 
     local commits = pr.commits and pr.commits.nodes or {}
@@ -27,8 +40,8 @@ function M.classify(pr)
     if pr.mergeable == "CONFLICTING" or pr.mergeStateStatus == "DIRTY" then
         return "action", "Merge conflicts"
     end
-    if pr.isInMergeQueue then
-        return "waiting", "In merge queue"
+    if pr.mergeStateStatus == "BEHIND" then
+        return "action", "Branch behind base"
     end
 
     local clean = pr.mergeStateStatus == "CLEAN" or pr.mergeStateStatus == "HAS_HOOKS"
@@ -41,9 +54,6 @@ function M.classify(pr)
     end
     if pr.reviewDecision == "REVIEW_REQUIRED" then
         return "waiting", "Review required"
-    end
-    if pr.mergeStateStatus == "BEHIND" then
-        return "waiting", "Branch behind base"
     end
     if pr.mergeStateStatus == "BLOCKED" then
         return "waiting", "Merge requirements not satisfied"

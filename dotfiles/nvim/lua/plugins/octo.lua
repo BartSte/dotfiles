@@ -4,6 +4,7 @@ return {
     event = "VeryLazy",
     keys = {
         { "<leader>pc", "<cmd>Octo pr list<CR>", desc = "PRs: current repository" },
+        { "<leader>po", "<cmd>Octo pr<CR>", desc = "PRs: open current branch PR" },
         { "<leader>pp", function() require("helpers.pr_attention").open() end, desc = "PRs: daily attention queue" },
         { "<leader>pi", function() require("helpers.pr_inbox").open("all") end, desc = "PRs: combined picker" },
         { "<leader>pr", function() require("helpers.pr_inbox").open("review") end, desc = "PRs: needs your review" },

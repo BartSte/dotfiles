@@ -1,5 +1,6 @@
 return {
     "bash",
+    "bicep",
     "cpp",
     "gitcommit",
     "json",

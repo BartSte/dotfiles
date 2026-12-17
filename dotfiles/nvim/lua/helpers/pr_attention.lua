@@ -2,19 +2,30 @@ local M = {}
 local memory = require("helpers.pr_attention_state")
 local board, snapshot, rows, checkpoints = nil, nil, {}, {}
 local show_all, loading, generation = false, false, 0
+local show_followups = false
 local context_directory
 local opening = false
 local merging = {}
-local approval_icon = "✓"
-local groups = { "Requested reviews", "Team requests", "Review follow-ups", "Your PRs" }
+local approval_icons = { none = "○", partial = "◐", all = "✓" }
+local months = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
+local group_order = { "review", "team", "drafts", "waiting", "action", "ready", "merging", "followup" }
+local group_titles = vim.tbl_extend("error", require("helpers.pr_inbox_state").titles, { followup = "Review follow-ups" })
+local group_rows, group_sorts = {}, {}
+local sort_options = {
+    { label = "Repository", field = "repository" },
+    { label = "Newest activity", field = "updated_at", descending = true },
+    { label = "Oldest activity", field = "updated_at" },
+    { label = "Smallest diff", field = "size" },
+    { label = "Largest diff", field = "size", descending = true },
+}
 local namespace = vim.api.nvim_create_namespace("PrAttention")
 local detail_namespace = vim.api.nvim_create_namespace("PrAttentionDetails")
 local detail_rows = {}
 local status_highlights = { NEW = "DiagnosticInfo", UPDATED = "DiagnosticWarn", ACTIVITY = "DiagnosticWarn",
     ACTION = "DiagnosticError", CHECKED = "Comment", SNOOZED = "Comment", WAITING = "Comment",
-    REVIEWED = "Special", ["MERGE?"] = "DiagnosticHint", DRAFT = "Comment" }
+    REVIEWED = "Special", ["MERGE?"] = "DiagnosticHint", MERGING = "DiagnosticHint", DRAFT = "Comment" }
 local status_icons = { NEW = "", UPDATED = "", ACTIVITY = "", ACTION = "", CHECKED = "",
-    SNOOZED = "󰒲", WAITING = "", REVIEWED = "", ["MERGE?"] = "", DRAFT = "" }
+    SNOOZED = "󰒲", WAITING = "", REVIEWED = "", ["MERGE?"] = "", MERGING = "", DRAFT = "" }
 
 local function theme()
     local function color(group)
@@ -22,7 +33,7 @@ local function theme()
     end
     local normal = color("Normal")
     for name, source in pairs({ Title = "Title", Muted = "Comment", Rule = "WinSeparator",
-        Repo = "Directory", Added = "DiagnosticHint", Removed = "DiagnosticError", Key = "Special" }) do
+        Repo = "Directory", Key = "Special" }) do
         vim.api.nvim_set_hl(0, "PrAttention" .. name,
             { fg = color(source).fg or normal.fg, bold = name == "Title", italic = false })
     end
@@ -71,31 +82,62 @@ local function selected()
     return pr
 end
 
-local function pad(text, width, align_right)
-    local spaces = string.rep(" ", math.max(0, width - vim.fn.strdisplaywidth(text)))
-    return align_right and spaces .. text or text .. spaces
+local function pad(text, width)
+    return text .. string.rep(" ", math.max(0, width - vim.fn.strdisplaywidth(text)))
 end
 
 local function pr_activity(updated_at)
     if type(updated_at) == "string" then
-        local date, time = updated_at:match("^(%d%d%d%d%-%d%d%-%d%d)T(%d%d:%d%d:%d%d)%.?%d*Z$")
-        if date then return date, "Last activity " .. date .. " " .. time .. " UTC" end
+        local date, time, fraction = updated_at:match("^(%d%d%d%d%-%d%d%-%d%d)T(%d%d:%d%d:%d%d)%.?(%d*)Z$")
+        if date then
+            local month = months[tonumber(date:sub(6, 7))]
+            if month then
+                local day = tonumber(date:sub(9, 10))
+                return day .. " " .. month, "Last activity " .. date .. " " .. time .. " UTC", date .. time .. fraction
+            end
+        end
     end
     return "—", "Last activity unavailable"
 end
 
-local function scratch(title, lines, filetype)
+local function approval_column(pr)
+    local approved, total, note = memory.approval_counts(pr)
+    if approved == nil then
+        if pr.reviewDecision == "APPROVED" then return approval_icons.all, "DiagnosticHint" end
+        return "", "PrAttentionMuted"
+    end
+    if total and approved == total then
+        return approval_icons.all .. " " .. approved .. "/" .. total, "DiagnosticHint"
+    end
+    local icon = approved == 0 and approval_icons.none or approval_icons.partial
+    local count = total and approved .. "/" .. total or approved .. "+"
+    return icon .. " " .. count, "PrAttentionMuted", note
+end
+
+local function sort_group(bucket, sort)
+    table.sort(bucket, function(left, right)
+        local a, b = left[sort.field], right[sort.field]
+        if a ~= b then
+            if a == nil or b == nil then return a ~= nil end
+            if sort.descending then return a > b end
+            return a < b
+        end
+        if left.repository ~= right.repository then return left.repository < right.repository end
+        return left.pr.number < right.pr.number
+    end)
+end
+
+local function scratch(title, lines)
     vim.cmd("botright new")
     local buffer = vim.api.nvim_get_current_buf()
     vim.bo[buffer].buftype = "nofile"
     vim.bo[buffer].bufhidden = "wipe"
     vim.bo[buffer].swapfile = false
-    vim.bo[buffer].filetype = filetype or "markdown"
+    vim.bo[buffer].filetype = "markdown"
     vim.api.nvim_buf_set_name(buffer, "pr-attention://" .. title .. "/" .. buffer)
     vim.api.nvim_buf_set_lines(buffer, 0, -1, false, lines)
     vim.bo[buffer].modifiable = false
     vim.keymap.set("n", "<C-c>", "<cmd>close<CR>", { buffer = buffer, silent = true })
-    return buffer
 end
 
 local function show_details()
@@ -135,23 +177,22 @@ local function review_details(status, indent, context)
     return actions
 end
 
-local function pr_context(pr, login, indent, width, activity)
+local function pr_context(pr, login, indent, width, item)
     local parts = { { indent, "PrAttentionMuted" } }
     local lines, used = {}, vim.fn.strdisplaywidth(indent)
+    local function finish_line()
+        lines[#lines + 1] = parts
+        parts, used = { { indent, "PrAttentionMuted" } }, vim.fn.strdisplaywidth(indent)
+    end
     local function append(text, group)
         local size = vim.fn.strdisplaywidth(text)
         if #parts > 1 and used + 5 + size > width then
-            lines[#lines + 1] = parts
-            parts, used = { { indent, "PrAttentionMuted" } }, vim.fn.strdisplaywidth(indent)
+            finish_line()
         end
         if #parts > 1 then parts[#parts + 1] = { "  ·  ", "PrAttentionMuted" } end
         parts[#parts + 1] = { text, group or "PrAttentionMuted" }
         used = used + size + (#parts > 2 and 5 or 0)
     end
-    if type(pr.author) == "table" and type(pr.author.login) == "string" then
-        append(pr.author.login == login and "by you" or "@" .. pr.author.login)
-    end
-    if type(pr.baseRefName) == "string" then append(" " .. pr.baseRefName, "PrAttentionRepo") end
     local commits = (type(pr.commits) == "table" and pr.commits.nodes) or {}
     local commit = commits[1] and commits[1].commit
     local rollup = type(commit) == "table" and commit.statusCheckRollup
@@ -159,14 +200,25 @@ local function pr_context(pr, login, indent, width, activity)
     local check_labels = { SUCCESS = { " CI passed", "DiagnosticHint" },
         FAILURE = { " CI failed", "DiagnosticError" }, ERROR = { " CI error", "DiagnosticError" },
         PENDING = { " CI pending", "DiagnosticWarn" }, EXPECTED = { " CI expected", "DiagnosticWarn" } }
-    local check = check_labels[checks]
-    if check then append(check[1], check[2]) else append("CI not reported") end
-    local review_labels = { APPROVED = { approval_icon, "DiagnosticHint" },
+    local review_labels = { APPROVED = { approval_icons.all .. " GitHub approval", "DiagnosticHint" },
         CHANGES_REQUESTED = { " changes requested", "DiagnosticWarn" }, REVIEW_REQUIRED = { " review required", "DiagnosticWarn" } }
     local review = review_labels[pr.reviewDecision]
     if review then append(review[1], review[2]) end
-    append(activity)
-    lines[#lines + 1] = parts
+    local check = check_labels[checks]
+    if check then append(check[1], check[2]) else append("CI not reported") end
+    if item.approval_note then append(item.approval_note) end
+    if pr.isDraft == true and item.status ~= "DRAFT" then append("Draft") end
+    finish_line()
+    if type(pr.author) == "table" and type(pr.author.login) == "string" then
+        append(pr.author.login == login and "by you" or "@" .. pr.author.login)
+    end
+    if type(pr.baseRefName) == "string" then append(" " .. pr.baseRefName, "PrAttentionRepo") end
+    append(item.activity)
+    if item.size ~= nil then
+        append("+" .. pr.additions, "DiagnosticHint")
+        append("−" .. pr.deletions, "DiagnosticError")
+    end
+    finish_line()
     return lines
 end
 
@@ -180,8 +232,9 @@ local function render()
     end
     local margin = "  "
     local lines, highlights = {}, {}
-    local previous = vim.api.nvim_get_current_buf() == board and rows[vim.api.nvim_win_get_cursor(0)[1]]
-    rows = {}
+    local cursor = vim.api.nvim_get_current_buf() == board and vim.api.nvim_win_get_cursor(0)[1]
+    local previous, previous_group = rows[cursor], group_rows[cursor]
+    rows, group_rows = {}, {}
     detail_rows = {}
     local function add(text, group, pr)
         lines[#lines + 1] = text
@@ -224,62 +277,67 @@ local function render()
         local common_owner = vim.tbl_count(owners) == 1 and next(owners) or nil
         add(margin .. snapshot.login .. " @ " .. snapshot.host .. (common_owner and "  ·  " .. common_owner or "")
             .. "  ·  " .. os.date("%H:%M", snapshot.updated_at), "PrAttentionMuted")
-        local buckets, checked, waiting, active = { {}, {}, {}, {} }, 0, 0, 0
-        local pr_width, added_width, removed_width = 0, 0, 0
+        local buckets, checked, waiting, active = {}, 0, 0, 0
+        for _, group in ipairs(group_order) do buckets[group] = {} end
+        local pr_width, author_width, approval_width = 0, 0, 5
         for _, pr in ipairs(snapshot.prs) do
             local reviews = memory.review_requests(pr, snapshot.login)
             local group, status, reason, quiet = memory.describe(pr, snapshot.login, checkpoints[pr.url], nil, reviews)
-            if status == "CHECKED" or status == "SNOOZED" then checked = checked + 1
-            elseif quiet then waiting = waiting + 1
-            else active = active + 1 end
-            if show_all or not quiet then
+            if group == "followup" and not show_followups then group = nil end
+            if group then
+                if quiet then checked = checked + 1
+                elseif status == "WAITING" or status == "MERGING" then waiting = waiting + 1
+                else active = active + 1 end
+            end
+            if group and (show_all or not quiet) then
                 local repository = common_owner and pr.repository.nameWithOwner:match("^[^/]+/(.+)$")
                     or pr.repository.nameWithOwner
-                local label = repository .. "#" .. pr.number
-                local added, removed = "+" .. (pr.additions or "?"), "−" .. (pr.deletions or "?")
-                pr_width = math.max(pr_width, vim.fn.strdisplaywidth(label))
-                added_width = math.max(added_width, vim.fn.strdisplaywidth(added))
-                removed_width = math.max(removed_width, vim.fn.strdisplaywidth(removed))
+                local pr_label = repository .. "#" .. pr.number
+                local author = type(pr.author) == "table" and type(pr.author.login) == "string"
+                    and pr.author.login ~= "" and "@" .. pr.author.login or "—"
+                local approval, approval_group, approval_note = approval_column(pr)
+                local date, activity, updated_at = pr_activity(pr.updatedAt)
+                local size = type(pr.additions) == "number" and type(pr.deletions) == "number"
+                    and pr.additions + pr.deletions or nil
+                pr_width = math.max(pr_width, vim.fn.strdisplaywidth(pr_label))
+                author_width = math.max(author_width, vim.fn.strdisplaywidth(author))
+                approval_width = math.max(approval_width, vim.fn.strdisplaywidth(approval))
                 buckets[group][#buckets[group] + 1] = {
-                    pr = pr, status = status, reason = reason, label = label, added = added, removed = removed,
-                    reviews = reviews,
+                    pr = pr, status = status, reason = reason, label = pr_label, repository = repository, author = author,
+                    approval = approval, approval_group = approval_group, approval_note = approval_note,
+                    date = date, activity = activity, updated_at = updated_at, size = size, reviews = reviews,
                 }
             end
         end
         segments({ { margin }, { active .. " to inspect", "PrAttentionTitle" },
-            { "   ·   " .. checked .. " checked/deferred   ·   " .. waiting .. " awaiting others", "PrAttentionMuted" } })
+            { "   ·   " .. checked .. " checked/deferred   ·   " .. waiting .. " waiting or merging", "PrAttentionMuted" } })
         if active == 0 then
             add("")
             add(margin .. "All caught up in this snapshot.", "PrAttentionMuted")
         end
-        for index, bucket in ipairs(buckets) do
-            table.sort(bucket, function(left, right) return left.pr.url < right.pr.url end)
+        for _, group in ipairs(group_order) do
+            local bucket = buckets[group]
             if #bucket > 0 then
+                local sort = group_sorts[group] or sort_options[1]
+                sort_group(bucket, sort)
                 add("")
-                segments({ { margin .. groups[index], "PrAttentionTitle" }, { "  " .. #bucket, "PrAttentionMuted" } })
+                segments({ { margin .. group_titles[group], "PrAttentionTitle" },
+                    { "  " .. #bucket .. "  ·  " .. sort.label, "PrAttentionMuted" } })
+                group_rows[#lines] = group
+                if cursor and not previous and previous_group == group then cursor = #lines end
             end
             for _, item in ipairs(bucket) do
                 local pr = item.pr
-                local activity_date, activity = pr_activity(pr.updatedAt)
                 local indent = margin .. string.rep(" ", 4)
                 local title = (pr.title or ""):gsub("%c", " ")
-                local title_parts = {}
-                if pr.isDraft == true and item.status ~= "DRAFT" then
-                    title_parts[#title_parts + 1] = { status_icons.DRAFT .. "  ", "PrAttentionMuted" }
-                end
-                local approval, all_approved = memory.approval_summary(pr)
-                if approval then
-                    title_parts[#title_parts + 1] = { approval_icon .. " " .. approval .. "  ",
-                        all_approved and "DiagnosticHint" or "PrAttentionMuted" }
-                end
-                local details = { { margin }, { pad(status_icons[item.status] or "?", 2), "PrAttentionStatus" .. item.status:gsub("%W", "") },
+                local status_group = "PrAttentionStatus" .. item.status:gsub("%W", "")
+                local details = { { margin }, { pad(status_icons[item.status], 2), status_group },
+                    { pad(item.approval, approval_width), item.approval_group },
                     { "  " }, { pad(item.label, pr_width), "PrAttentionRepo" }, { "  " },
-                    { pad(activity_date, 10), "PrAttentionMuted" }, { "  " },
-                    { pad(item.added, added_width, true), "PrAttentionAdded" }, { " " },
-                    { pad(item.removed, removed_width, true), "PrAttentionRemoved" } }
+                    { pad(item.author, author_width), "PrAttentionMuted" }, { "  " },
+                    { pad(item.date, 6), "PrAttentionMuted" } }
                 local title_space = width - 3
                 for _, part in ipairs(details) do title_space = title_space - vim.fn.strdisplaywidth(part[1]) end
-                for _, part in ipairs(title_parts) do title_space = title_space - vim.fn.strdisplaywidth(part[1]) end
                 if title_space >= 18 then
                     if vim.fn.strdisplaywidth(title) > title_space then
                         local length = vim.fn.strchars(title)
@@ -290,19 +348,18 @@ local function render()
                         title = title .. "…"
                     end
                     details[#details + 1] = { "  " }
-                    vim.list_extend(details, title_parts)
                     details[#details + 1] = { title, "PrAttentionTitle" }
                     segments(details, pr)
                 else
                     segments(details, pr)
-                    table.insert(title_parts, 1, { indent })
-                    title_parts[#title_parts + 1] = { title, "PrAttentionTitle" }
-                    segments(title_parts, pr)
+                    group_rows[#lines] = group
+                    segments({ { indent }, { title, "PrAttentionTitle" } }, pr)
                 end
+                group_rows[#lines] = group
                 local reason = item.reason:gsub("%c", " ")
-                local parts = { { indent }, { item.status, "PrAttentionStatus" .. item.status:gsub("%W", "") },
+                local parts = { { indent }, { item.status, status_group },
                     { "  ·  " .. reason, "PrAttentionMuted" } }
-                local context = pr_context(pr, snapshot.login, indent, width, activity)
+                local context = pr_context(pr, snapshot.login, indent, width, item)
                 detail_rows[#lines] = { pr = pr, parts = parts, context = context,
                     review_actions = review_details(item.reviews, indent, context),
                     blocker = reason:lower():find("fail", 1, true) }
@@ -310,9 +367,10 @@ local function render()
         end
         add("")
         add(margin .. string.rep("─", math.max(1, math.min(width - 2 * #margin, 72))), "PrAttentionRule")
-        controls({ { "<CR>", "open" }, { "R", "review" }, { "F", "conflicts" }, { "A", "respond" },
-            { "m", "merge" }, { "M", "auto-merge" }, { "<C-r>", "refresh" }, { "?", "keys" } })
-        if show_all then add(margin .. "Showing all PRs · a to hide quiet items", "PrAttentionMuted") end
+        controls({ { "<CR>", "open" }, { "R", "review" }, { "C", "conflicts" }, { "A", "respond" },
+            { "m", "merge" }, { "M", "auto-merge" }, { "F", show_followups and "hide follow-ups" or "show follow-ups" },
+            { "S", "sort group" }, { "<C-r>", "refresh" }, { "?", "keys" } })
+        if show_all then add(margin .. "Showing all inbox PRs · a to hide checked and deferred items", "PrAttentionMuted") end
     else
         add("  No PR snapshot available.", "PrAttentionMuted")
         controls({ { "<C-r>", "refresh" }, { "<C-c>", "close" } })
@@ -338,8 +396,26 @@ local function render()
                 break
             end
         end
+    elseif cursor and previous_group and group_rows[cursor] == previous_group then
+        vim.api.nvim_win_set_cursor(0, { cursor, 0 })
     end
     show_details()
+end
+
+local function select_group_sort()
+    local group = group_rows[vim.api.nvim_win_get_cursor(0)[1]]
+    if not group then
+        feedback("Move the cursor to a PR group or one of its rows.")
+        return
+    end
+    vim.ui.select(sort_options, {
+        prompt = "Sort " .. group_titles[group],
+        format_item = function(sort) return sort.label end,
+    }, function(sort)
+        if not sort then return end
+        group_sorts[group] = sort
+        render()
+    end)
 end
 
 local function board_window(restore)
@@ -366,34 +442,32 @@ local function show_keys()
     scratch("keys", {
         "# PR attention", "", "Status", "    New PR", "    Updated code", "    New activity",
         "    Action required", "    Checked locally", "  󰒲  Deferred", "    Waiting for others",
-        "    Previously reviewed", "    Merge candidate", "  " .. status_icons.DRAFT .. "  Draft",
-        "  " .. approval_icon .. "  Approved (with reviewer count when available)", "",
+        "    Previously reviewed", "    Ready to merge or in merge queue", "  " .. status_icons.DRAFT .. "  Draft",
+        "  ○  No approvals", "  ◐  Some approvals", "  ✓  All counted reviewers approved or GitHub reports approval",
+        "  + after a count means the total is unknown", "",
         "Open", "  <CR>  Open in Octo", "  <C-b>  Open in the browser",
-        "  D  Code changes and feedback since the last assessment", "  <localleader>po  Open the PR worktree editor",
+        "  <localleader>po  Open the PR worktree editor",
         "", "Codex", "  R  Review the PR and add findings to a pending review automatically",
-        "  F  Rebase and resolve your PR conflicts; commit everything and stop before pushing",
+        "  C  Rebase and resolve your PR conflicts; commit everything and stop before pushing",
         "  A  Assess feedback in a dedicated PR session",
         "", "Merge", "  m  Merge the selected PR", "  M  Enable auto-merge for the selected PR",
-        "", "Queue", "  d  Mark this snapshot checked", "  s  Defer until tomorrow", "  u  Undo the local checkpoint",
-        "  a  Show or hide quiet PRs", "  <C-r>  Refresh", "  <C-c>  Close", "", "Press <C-c> to return.",
+        "", "Queue", "  s  Defer until tomorrow", "  u  Clear the deferral or saved checkpoint",
+        "  a  Show or hide checked and deferred PRs", "  F  Show or hide review follow-ups",
+        "  S  Sort the group under the cursor",
+        "  <C-r>  Refresh", "  <C-c>  Close", "", "Press <C-c> to return.",
     })
 end
 
-local function checkpoint(snooze)
+local function defer()
     local pr = selected()
     if not pr or not snapshot then return end
-    local until_date
-    if snooze then
-        local tomorrow = os.date("*t")
-        tomorrow.day, tomorrow.hour, tomorrow.min, tomorrow.sec = tomorrow.day + 1, 0, 0, 0
-        until_date = os.time(tomorrow)
-    end
-    local record, err = memory.write(snapshot.host, snapshot.login, pr, until_date)
+    local tomorrow = os.date("*t")
+    tomorrow.day, tomorrow.hour, tomorrow.min, tomorrow.sec = tomorrow.day + 1, 0, 0, 0
+    local record, err = memory.defer(snapshot.host, snapshot.login, pr, os.time(tomorrow))
     if not record then notify(err, vim.log.levels.ERROR); return end
     checkpoints[pr.url] = record
     render()
-    notify(snooze and "Deferred locally until tomorrow. New activity will resurface this PR."
-        or "Checked this snapshot locally. No GitHub review was posted.")
+    notify("Deferred locally until tomorrow. New activity will resurface this PR.")
 end
 
 local function command(arguments, callback, on_error)
@@ -444,121 +518,6 @@ local function merge_pr(auto)
         notify(message ~= "" and message or "GitHub accepted the merge request for " .. label(pr) .. ".")
         M.refresh(true)
     end, done)
-end
-
-local function append_comparison(lines, comparison, baseline, head)
-    if not baseline then
-        lines[#lines + 1] = "Open the full PR in Octo to see the code changes before your first assessment."
-        return
-    end
-    if baseline == head then
-        lines[#lines + 1] = "The PR head matches the last assessment."
-        return
-    end
-    if not comparison then return end
-    vim.list_extend(lines, { baseline .. " → " .. head, "", "Comparison: " .. comparison.status })
-    if comparison.status ~= "ahead" then
-        lines[#lines + 1] = "History diverged or moved backwards. Compare both snapshots in the worktree."
-    end
-    vim.list_extend(lines, { "", "~~~diff" })
-    for _, file in ipairs(comparison.files or {}) do
-        local previous = file.previous_filename or file.filename
-        vim.list_extend(lines, { "diff --git a/" .. previous .. " b/" .. file.filename,
-            "--- a/" .. previous, "+++ b/" .. file.filename })
-        if type(file.patch) == "string" then vim.list_extend(lines, vim.split(file.patch, "\n", { plain = true }))
-        else lines[#lines + 1] = "[Patch unavailable: inspect this file in Octo or the worktree.]" end
-    end
-    lines[#lines + 1] = "~~~"
-    if #(comparison.files or {}) >= 300 then
-        lines[#lines + 1] = "GitHub returns at most 300 files. Use the worktree for a complete comparison."
-    end
-end
-
-local function collect_feedback(items, pages, kind, login, since)
-    for _, page in ipairs(pages) do
-        for _, item in ipairs(page) do
-            local author = type(item.user) == "table" and item.user.login or nil
-            local timestamp = item.updated_at or item.submitted_at
-            if item.state ~= "PENDING" and author ~= login and type(timestamp) == "string"
-                and (not since or timestamp > since) then
-                local description = kind
-                if type(item.state) == "string" then description = description .. " (" .. item.state .. ")" end
-                if type(item.path) == "string" then
-                    description = description .. " · " .. item.path:gsub("%c", " ")
-                    if type(item.line) == "number" then description = description .. ":" .. item.line end
-                end
-                items[#items + 1] = { description = description, author = author and "@" .. author or "Unknown author",
-                    time = timestamp, body = item.body, url = type(item.html_url) == "string" and item.html_url or "" }
-            end
-        end
-    end
-end
-
-local function changes()
-    local pr = selected()
-    if not pr then return end
-    local login, host = snapshot.login, snapshot.host
-    local baseline, source, since = memory.baseline(pr, login, checkpoints[pr.url])
-    local repo = "repos/" .. pr.repository.nameWithOwner
-    local pull = repo .. "/pulls/" .. pr.number
-    local requests = {
-        { name = "PR comments", endpoint = repo .. "/issues/" .. pr.number .. "/comments", kind = "Comment" },
-        { name = "reviews", endpoint = pull .. "/reviews", kind = "Review" },
-        { name = "inline comments", endpoint = pull .. "/comments", kind = "Inline comment" },
-    }
-    if baseline and baseline ~= pr.headRefOid then
-        requests[#requests + 1] = { name = "code comparison", endpoint = repo .. "/compare/" .. baseline .. "..." .. pr.headRefOid }
-    end
-    local items, errors, remaining, comparison = {}, {}, #requests, nil
-    local function finish()
-        remaining = remaining - 1
-        if remaining > 0 then return end
-        table.sort(items, function(a, b)
-            if a.time == b.time then return a.url < b.url end
-            return a.time > b.time
-        end)
-        local title = since and ("Changes since " .. source .. " (" .. since .. ")") or "PR changes and feedback"
-        local lines = { "# " .. label(pr), "", title, "", "## Feedback", "" }
-        for _, item in ipairs(items) do
-            vim.list_extend(lines, { "### " .. item.description .. " · " .. item.author .. " · " .. item.time, "", item.url })
-            if type(item.body) == "string" and item.body ~= "" then
-                lines[#lines + 1] = ""
-                for _, line in ipairs(vim.split(item.body, "\r?\n")) do
-                    lines[#lines + 1] = "    " .. line:gsub("%c", " ")
-                end
-            end
-            lines[#lines + 1] = ""
-        end
-        if #items == 0 then
-            local incomplete = errors["PR comments"] or errors.reviews or errors["inline comments"]
-            vim.list_extend(lines, { incomplete and "No feedback in the available results." or "No new feedback.", "" })
-        end
-        vim.list_extend(lines, { "## Code changes", "" })
-        append_comparison(lines, comparison, baseline, pr.headRefOid)
-        if next(errors) then
-            vim.list_extend(lines, { "", "## Unavailable", "" })
-            for _, request in ipairs(requests) do
-                if errors[request.name] then lines[#lines + 1] = "- " .. request.name end
-            end
-        end
-        scratch("changes-since-review", lines)
-        feedback("Opened changes for " .. label(pr) .. ".")
-    end
-    feedback("Loading changes for " .. label(pr) .. "...")
-    for _, request in ipairs(requests) do
-        local arguments = { "api", "--hostname", host }
-        if request.kind then vim.list_extend(arguments, { "--paginate", "--slurp" }) end
-        arguments[#arguments + 1] = request.endpoint
-        command(arguments, function(output)
-            local data = vim.json.decode(output)
-            if request.kind then collect_feedback(items, data, request.kind, login, since)
-            else comparison = data end
-            finish()
-        end, function()
-            errors[request.name] = true
-            finish()
-        end)
-    end
 end
 
 local author_actions = { conflicts = "Conflict resolution", respond = "Review response" }
@@ -663,7 +622,7 @@ local function codex_prompt(pr, action)
             "Ask for separate final approval before pushing commits or posting replies.",
             "At final approval, show the worktree path and a :DiffviewOpen <expected-head>..<local-head> command with both commit SHAs.",
             "Tell me that <localleader>po in PR Attention opens Neovim in this worktree for inspection.",
-            "End each proposed GitHub reply with this line: _Codex (AI) for Bart._",
+            "End each proposed GitHub reply with this line: _Written by an AI agent for Bart_",
         })
     else
         vim.list_extend(prompt, {
@@ -676,7 +635,7 @@ local function codex_prompt(pr, action)
             "Use Keep pending as the only review mode for this task. Never submit the review.",
             "Anchor each finding inline on a valid line in the current PR diff. Omit duplicate or resolved findings.",
             "If a finding has no valid diff anchor, use the pending review body only if you can preserve its existing text.",
-            "Include this final line in each new comment and any text you add to the review body: _Codex (AI) for Bart._",
+            "Include this final line in each new comment and any text you add to the review body: _Written by an AI agent for Bart_",
             "Before writing, revalidate the PR head, diff anchors, duplicates, and ownership of the pending review.",
             "Add actionable findings to my existing pending review or create one if needed. Write without waiting for confirmation.",
             "If no actionable findings remain, do not create an empty review.",
@@ -892,8 +851,7 @@ function M.open()
                     require("octo.utils").get_pull_request(pr.number, pr.repository.nameWithOwner)
                 end
             end,
-            d = function() checkpoint(false) end,
-            s = function() checkpoint(true) end,
+            s = defer,
             u = function()
                 local pr = selected()
                 if not pr then return end
@@ -907,14 +865,19 @@ function M.open()
             a = function()
                 show_all = not show_all
                 render()
-                feedback(show_all and "Showing all PRs." or "Showing PRs that need attention.")
+                feedback(show_all and "Showing all inbox PRs." or "Checked and deferred PRs are hidden.")
             end,
-            D = changes, ["<localleader>po"] = open_pr_editor,
+            F = function()
+                show_followups = not show_followups
+                render()
+            end,
+            ["<localleader>po"] = open_pr_editor,
             R = function() start_codex("review") end,
-            F = function() start_codex("conflicts") end,
+            C = function() start_codex("conflicts") end,
             A = function() start_codex("respond") end,
             m = function() merge_pr(false) end,
             M = function() merge_pr(true) end,
+            S = select_group_sort,
             ["?"] = show_keys,
             ["<C-b>"] = function()
                 local pr = selected()

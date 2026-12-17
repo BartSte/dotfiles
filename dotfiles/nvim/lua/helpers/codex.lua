@@ -126,16 +126,33 @@ local function select_pane(payload, panes, options)
         return
     end
 
-    vim.ui.select(panes, {
-        prompt = "Select a Codex pane:",
-        format_item = function(pane)
-            local title = pane.title ~= "" and pane.title or "(no title)"
-            local path = pane.path ~= "" and pane.path or "(no directory)"
-            return string.format("%s  %s  %s", pane.target, path, title)
-        end,
-    }, function(pane)
-        if pane == nil then
+    local panes_per_window = {}
+    for _, pane in ipairs(panes) do
+        panes_per_window[pane.window] = (panes_per_window[pane.window] or 0) + 1
+    end
+
+    local choices, lines = {}, {}
+    for _, pane in ipairs(panes) do
+        local number = pane.window
+        if panes_per_window[pane.window] > 1 then
+            number = number .. "." .. pane.index
+        end
+        choices[number] = pane
+        local title = pane.title ~= "" and pane.title or "(no title)"
+        local path = pane.path ~= "" and pane.path or "(no directory)"
+        lines[#lines + 1] = string.format("%s  %s  %s", number, path, title)
+    end
+    lines[#lines + 1] = "Send to Codex window or pane: "
+
+    vim.ui.input({ prompt = table.concat(lines, "\n") }, function(input)
+        input = vim.trim(input or "")
+        if input == "" then
             notify("Codex pane selection canceled.", vim.log.levels.INFO)
+            return
+        end
+        local pane = choices[input]
+        if pane == nil then
+            notify("Select a window or pane number from the list.", vim.log.levels.WARN)
             return
         end
         send_to_pane(payload, pane, options)

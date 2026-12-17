@@ -20,16 +20,10 @@ local function cache_context()
     }))
 end
 
-local titles = {
+local titles = vim.tbl_extend("error", state.titles, {
     all = "Combined PR inbox",
-    review = "Needs your review",
-    team = "Needs your teams' review",
-    drafts = "Your drafts",
-    waiting = "Waiting for review or checks",
-    action = "Needs action",
-    ready = "Ready to merge",
     followup = "Previously reviewed PRs",
-}
+})
 
 local badges = {
     review = { "REVIEW", "100;180;255" },
@@ -38,6 +32,7 @@ local badges = {
     waiting = { "WAITING", "255;210;110" },
     action = { "ACTION", "255;125;145" },
     ready = { "MERGE", "120;220;160" },
+    merging = { "MERGING", "120;220;160" },
     followup = { "FOLLOW-UP", "155;190;190" },
 }
 
@@ -62,6 +57,9 @@ local search_fields = [[
         number title url state isDraft headRefOid updatedAt baseRefName headRefName
         additions deletions author { login }
         comments(last: 1) { nodes { id updatedAt author { login } } }
+        recentComments: comments(last: 10) @include(if: $followup) {
+          nodes { id updatedAt author { login } }
+        }
         reviews(last: 20) {
           nodes { author { login } state submittedAt commit { oid } }
           pageInfo { hasPreviousPage }
@@ -223,7 +221,7 @@ local function fetch_combined(callback, on_error)
     local remaining = #sources
     local failed = false
     local query = [[
-        query($search: String!, $first: Int!, $after: String, $authored: Boolean!) {
+        query($search: String!, $first: Int!, $after: String, $authored: Boolean!, $followup: Boolean!) {
             viewer { login }
             matches: search(query: $search, type: ISSUE, first: $first, after: $after) {
     ]] .. search_fields .. "} }"
@@ -255,7 +253,7 @@ local function fetch_combined(callback, on_error)
         local search = "is:pr is:open " .. filter_for(source, "@me") .. " sort:updated-desc"
         local function page(after, size, fetched)
             local variables = { search = search, first = math.min(size, 1000 - fetched), after = after,
-                authored = source == "authored" }
+                authored = source == "authored", followup = source == "reviewed" }
             graphql(query, variables, function(data)
                 if failed then return end
                 local connection = data.matches

@@ -1,6 +1,7 @@
 local treesitter = require("nvim-treesitter")
 
 treesitter.setup()
+vim.treesitter.language.register("bicep", "bicep-params")
 
 local function configure_folds(bufnr)
     local winid = vim.api.nvim_get_current_win()
