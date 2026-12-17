@@ -1,4 +1,5 @@
 local M = {}
+local inbox = require("helpers.pr_inbox_state")
 
 local function present(value)
     return value ~= nil and value ~= vim.NIL
@@ -32,7 +33,8 @@ function M.fingerprint(pr)
     -- updatedAt is an activity signal, not proof of a reply needing a response.
     return vim.fn.sha256(canonical({ head = pr.headRefOid, activity = pr.updatedAt, decision = pr.reviewDecision,
         mergeable = pr.mergeable, merge_state = pr.mergeStateStatus, draft = pr.isDraft, checks = pr.commits,
-        reviews = pr.reviews, comments = pr.comments, requests = pr.timelineItems, categories = pr.inbox_categories,
+        reviews = pr.reviews, comments = pr.comments, recent_comments = pr.recentComments,
+        requests = pr.timelineItems, categories = pr.inbox_categories,
         -- Only authored PRs include these connections in existing checkpoints.
         pending_reviews = pr.latestReviews and pr.reviewRequests, latest_reviews = pr.latestReviews,
         opinionated_reviews = pr.latestReviews and pr.latestOpinionatedReviews }))
@@ -53,7 +55,7 @@ local function requested_reviewer(request)
     end
 end
 
-function M.approval_summary(pr)
+function M.approval_counts(pr)
     if not present(pr.reviewRequests) and not present(pr.latestOpinionatedReviews) then return nil end
     local requests, complete_requests = connection_nodes(pr.reviewRequests)
     local reviews, complete_reviews = connection_nodes(pr.latestOpinionatedReviews)
@@ -86,12 +88,12 @@ function M.approval_summary(pr)
     end
     local total = vim.tbl_count(reviewers)
     if not (complete_requests and complete_reviews) then
-        return ("%d · incomplete"):format(approved), false
+        return approved, nil, "Approval data incomplete"
     end
     if next(teams) then
-        return ("%d · team review pending"):format(approved), false
+        return approved, nil, "Team review pending"
     end
-    if total > 0 then return ("%d/%d"):format(approved, total), approved == total end
+    if total > 0 then return approved, total end
 end
 
 function M.review_requests(pr, login)
@@ -157,8 +159,18 @@ end
 function M.describe(pr, login, checkpoint, now, review_requests)
     local categories = pr.inbox_categories or {}
     local own = present(pr.author) and pr.author.login == login
-    local group = own and 4 or vim.tbl_contains(categories, "review") and 1
-        or vim.tbl_contains(categories, "team") and 2 or 3
+    local group, reason
+    if own then
+        group, reason = inbox.classify(pr)
+    elseif vim.tbl_contains(categories, "review") then
+        group = "review"
+    elseif vim.tbl_contains(categories, "team") then
+        group = "team"
+    elseif vim.tbl_contains(categories, "followup") then
+        group = "followup"
+    else
+        return nil
+    end
     local unchanged = checkpoint and checkpoint.fingerprint == M.fingerprint(pr)
     if unchanged then
         if checkpoint.snoozed_until and checkpoint.snoozed_until > (now or os.time()) then
@@ -168,10 +180,11 @@ function M.describe(pr, login, checkpoint, now, review_requests)
         end
     end
     if own then
+        if group == "drafts" then return group, "DRAFT", reason, false end
+        if group == "merging" then return group, "MERGING", reason, false end
         review_requests = review_requests or M.review_requests(pr, login)
-        local category, reason = require("helpers.pr_inbox_state").classify(pr)
-        if category == "ready" then reason = "Merge candidate: inspect requirements" end
-        if category ~= "action" and category ~= "ready" then
+        if group == "ready" then return group, "MERGE?", "Merge candidate: inspect requirements", false end
+        if group == "waiting" then
             if review_requests and (review_requests.request or #review_requests.rerequest > 0) then
                 return group, "ACTION", "Review request needs attention", false
             end
@@ -191,13 +204,31 @@ function M.describe(pr, login, checkpoint, now, review_requests)
                 end
             end
         end
-        return group, category == "action" and "ACTION" or category == "ready" and "MERGE?"
-            or category == "drafts" and "DRAFT" or "WAITING", reason, category == "waiting"
+        return group, group == "action" and "ACTION" or "WAITING", reason, false
     end
-    local baseline, source = M.baseline(pr, login, checkpoint)
+    local baseline, source, since = M.baseline(pr, login, checkpoint)
     if baseline and baseline ~= pr.headRefOid then
         return group, "UPDATED", "Code changed since " .. source, false
-    elseif checkpoint then
+    end
+    if group == "followup" then
+        if not since then return nil end
+        local comments = connection_nodes(pr.recentComments or pr.comments)
+        for _, comment in ipairs(comments) do
+            if type(comment.author) == "table" and comment.author.login ~= login
+                and type(comment.updatedAt) == "string" and comment.updatedAt > since then
+                return group, "ACTIVITY", "PR comment since " .. source, false
+            end
+        end
+        local reviews = connection_nodes(pr.reviews)
+        for _, review in ipairs(reviews) do
+            if type(review.author) == "table" and review.author.login ~= login and review.state == "COMMENTED"
+                and type(review.submittedAt) == "string" and review.submittedAt > since then
+                return group, "ACTIVITY", "Review comment since " .. source, false
+            end
+        end
+        return nil
+    end
+    if checkpoint then
         return group, "ACTIVITY", "Activity or check state changed: inspect context", false
     elseif baseline then
         return group, "REVIEWED", "Previously reviewed head: inspect requests and conversations", false
@@ -229,20 +260,15 @@ function M.read(host, login, url)
     return record
 end
 
-function M.write(host, login, pr, snoozed_until)
+function M.defer(host, login, pr, snoozed_until)
     local path = checkpoint_path(host, login, pr.url)
     local previous, read_error = M.read(host, login, pr.url)
     if read_error then return nil, read_error end
     vim.fn.mkdir(vim.fs.dirname(path), "p", 448)
     local record = { version = 1, host = host, login = login, url = pr.url, head = pr.headRefOid,
         checked_at = os.date("!%Y-%m-%dT%H:%M:%SZ"), fingerprint = M.fingerprint(pr),
-        snoozed_until = snoozed_until }
-    if snoozed_until then
-        record.baseline_head = previous and previous.baseline_head or nil
-        record.baseline_at = previous and previous.baseline_at or nil
-    else
-        record.baseline_head, record.baseline_at = pr.headRefOid, record.checked_at
-    end
+        snoozed_until = snoozed_until, baseline_head = previous and previous.baseline_head,
+        baseline_at = previous and previous.baseline_at }
     local temporary = path .. ".tmp-" .. vim.uv.os_getpid() .. "-" .. vim.uv.hrtime()
     local descriptor, err = vim.uv.fs_open(temporary, "wx", 384)
     if not descriptor then return nil, err end

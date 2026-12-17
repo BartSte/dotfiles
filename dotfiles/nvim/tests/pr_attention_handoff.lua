@@ -130,7 +130,7 @@ local ok, err = xpcall(function()
     local function close_codex(pane)
         run_tmux("kill-window", "-t", pane)
     end
-    for _, key in ipairs({ "c", "C" }) do assert(not mapping(key), "Old Codex action remains: " .. key) end
+    assert(not mapping("c"), "The old lowercase conflict action must stay absent")
     select_pr()
     vim.env.TMUX = nil
     action("R")
@@ -155,7 +155,7 @@ local ok, err = xpcall(function()
         "By pressing R, I authorize you", "Skip its draft approval step", "Write without waiting for confirmation",
         "Preserve existing pending comments", "Keep pending as the only review mode", "Never submit the review",
         "Anchor each finding inline on a valid line in the current PR diff", "preserve its existing text",
-        "review remains PENDING", "_Codex (AI) for Bart._" }) do
+        "review remains PENDING", "_Written by an AI agent for Bart_" }) do
         assert(prompt:find(text, 1, true), "Missing review requirement: " .. text)
     end
     local first_calls = #calls
@@ -215,22 +215,22 @@ local ok, err = xpcall(function()
     assert(calls[4][1] == "tsp" and #sessions == 1)
 
     calls = {}
-    action("F")
+    action("C")
     assert(vim.wait(1000, function() return notices[#notices]:find("own PRs only", 1, true) ~= nil end))
     assert(#calls == 1, "A colleague's PR must not prepare a resolver worktree")
     pr.author.login, fresh_author = "bart", "colleague"
     calls = {}
-    action("F")
+    action("C")
     assert(vim.wait(1000, function() return #calls == 2 end))
     vim.wait(50)
     assert(#sessions == 1, "Fresh metadata must confirm ownership")
     calls, fresh_author, mergeable = {}, nil, "MERGEABLE"
-    action("F")
+    action("C")
     assert(vim.wait(1000, function() return #calls == 2 end))
     vim.wait(50)
     assert(#sessions == 1, "A PR without conflicts must not start a resolver")
     calls, mergeable = {}, "CONFLICTING"
-    action("F")
+    action("C")
     assert(vim.wait(1000, function() return response_session ~= nil end))
     local conflict = wait_for_session(2, response_session)
     assert(sessions[2].notify == nil, "Conflict resolution must not enable review notifications")
@@ -261,7 +261,7 @@ local ok, err = xpcall(function()
     assert(sessions[3].notify == nil, "Review response must not enable review notifications")
     for _, text in ipairs({ pr.url, pr.headRefOid, "$pr-respond", "numbered changes and replies",
         "approval before making local changes or commits", "separate final approval before pushing commits or posting replies",
-        ":DiffviewOpen", "<localleader>po in PR Attention", "_Codex (AI) for Bart._" }) do
+        ":DiffviewOpen", "<localleader>po in PR Attention", "_Written by an AI agent for Bart_" }) do
         assert(captured.prompt:find(text, 1, true), "Missing response requirement: " .. text)
     end
     first_calls, switched_to = #calls, nil
@@ -272,7 +272,7 @@ local ok, err = xpcall(function()
         and run_tmux("display-message", "-p", "-t", "response:", "#{pane_id}") == captured.pane,
         "Repeated response actions must return to the existing Codex window")
     switched_to = nil
-    action("F")
+    action("C")
     assert(vim.wait(1000, function() return switched_to == conflict.pane end),
         "Conflict resolution must reopen its own pane while a response is open for the same PR")
 

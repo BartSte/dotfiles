@@ -16,8 +16,14 @@ end
 
 local item = pr()
 local group, status = memory.describe(item, "bart")
-assert(group == 1 and status == "UPDATED", "Submitted reviews establish the initial baseline")
-local record = assert(memory.write("github.com", "bart", item))
+assert(group == "review" and status == "UPDATED", "Submitted reviews establish the initial baseline")
+-- A saved checkpoint from before the mark-checked action was removed.
+local checkpoint_dir = vim.fs.joinpath(temporary, "codex", "pr-attention", "github.com", "bart", "checkpoints")
+vim.fn.mkdir(checkpoint_dir, "p")
+local record = { version = 1, host = "github.com", login = "bart", url = item.url, head = item.headRefOid,
+    checked_at = "2026-11-06T10:00:00Z", fingerprint = memory.fingerprint(item),
+    baseline_head = item.headRefOid, baseline_at = "2026-11-06T10:00:00Z" }
+vim.fn.writefile({ vim.json.encode(record) }, vim.fs.joinpath(checkpoint_dir, vim.fn.sha256(item.url) .. ".json"))
 assert(record.baseline_head == item.headRefOid)
 local stored = assert(memory.read("github.com", "bart", item.url))
 assert(select(2, memory.describe(item, "bart", stored)) == "CHECKED")
@@ -33,7 +39,7 @@ item.updatedAt = "2026-11-06T11:00:00Z"
 assert(select(2, memory.describe(item, "bart", stored)) == "ACTIVITY", "Feedback can change at an unchanged head")
 item.headRefOid = string.rep("c", 40)
 assert(select(2, memory.describe(item, "bart", stored)) == "UPDATED")
-local deferred = assert(memory.write("github.com", "bart", item, os.time() + 3600))
+local deferred = assert(memory.defer("github.com", "bart", item, os.time() + 3600))
 assert(select(2, memory.describe(item, "bart", deferred)) == "SNOOZED")
 assert(memory.baseline(item, "bart", deferred) == stored.baseline_head, "Deferral must not advance the assessed head")
 assert(select(2, memory.describe(item, "bart", deferred, os.time() + 7200)) == "UPDATED", "Due deferrals become eligible")
@@ -41,11 +47,11 @@ item.updatedAt = "2026-11-06T12:00:00Z"
 assert(select(2, memory.describe(item, "bart", deferred)) ~= "SNOOZED", "New activity ends a deferral")
 
 assert(memory.clear("github.com", "bart", item.url))
-local no_assessment = assert(memory.write("github.com", "bart", item, os.time() + 3600))
+local no_assessment = assert(memory.defer("github.com", "bart", item, os.time() + 3600))
 assert(memory.baseline(item, "bart", no_assessment) == string.rep("a", 40), "Snoozing alone is not an assessment")
 
 item.author.login = "bart"
-assert(memory.describe(item, "bart") == 4, "Own PRs come after colleague review work")
+assert(memory.describe(item, "bart") == "waiting", "Authored PRs use their own inbox section")
 item.reviews.nodes = {}
 item.comments = { nodes = { { author = { login = "reviewer" }, updatedAt = "2026-11-06T11:00:00Z" } } }
 assert(select(2, memory.describe(item, "bart")) == "ACTIVITY", "Ordinary comments on authored PRs cannot be hidden as waiting")
@@ -97,17 +103,18 @@ local approvals = pr()
 local previous_fingerprint = memory.fingerprint(approvals)
 approvals.latestOpinionatedReviews = connection({ review("alice", "APPROVED", true) })
 approvals.reviewRequests = connection({ { requestedReviewer = { login = "ben" } } })
-assert(memory.approval_summary(approvals) == "1/2")
+assert(vim.deep_equal({ memory.approval_counts(approvals) }, { 1, 2 }))
 assert(memory.fingerprint(approvals) == previous_fingerprint, "Approval labels must preserve existing checkpoints")
 table.insert(approvals.latestOpinionatedReviews.nodes, review("ben", "APPROVED", true))
-assert(memory.approval_summary(approvals) == "1/2", "A re-requested reviewer still has a pending review")
+assert(vim.deep_equal({ memory.approval_counts(approvals) }, { 1, 2 }), "A re-requested reviewer still has a pending review")
 approvals.reviewRequests = connection()
-assert(select(2, memory.approval_summary(approvals)), "Both reviewers have approved")
-assert(memory.approval_summary(approvals) == "2/2")
+assert(vim.deep_equal({ memory.approval_counts(approvals) }, { 2, 2 }), "Both reviewers have approved")
 approvals.reviewRequests.nodes = { { requestedReviewer = { slug = "team", organization = { login = "example" } } } }
-assert(memory.approval_summary(approvals) == "2 · team review pending")
+local approved, total, note = memory.approval_counts(approvals)
+assert(approved == 2 and total == nil and note == "Team review pending")
 approvals.reviewRequests.pageInfo.hasNextPage = true
-assert(memory.approval_summary(approvals) == "2 · incomplete", "Incomplete data cannot establish an approval ratio")
+approved, total, note = memory.approval_counts(approvals)
+assert(approved == 2 and total == nil and note == "Approval data incomplete")
 
 -- Exercise the board through its real buffer mappings, with synthetic read-only discovery.
 local callbacks, on_error
@@ -145,19 +152,22 @@ local function action(key)
     end
     error("Missing mapping: " .. key)
 end
+for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(buffer, "n")) do
+    assert(mapping.lhs ~= "D" and mapping.lhs ~= "d" and mapping.lhs ~= ",f", "Removed mappings must stay absent")
+end
 vim.api.nvim_win_set_cursor(0, { 1, 0 })
 local before_invalid_action = content()
-action("d")
+action("s")
 assert(content() == before_invalid_action and notifications[#notifications].message:find("No PR selected", 1, true),
     "An action on the header must explain why it did nothing")
 for line, text in ipairs(vim.api.nvim_buf_get_lines(buffer, 0, -1, false)) do
     if text:find("project#42", 1, true) then vim.api.nvim_win_set_cursor(0, { line, 0 }); break end
 end
-action("d")
-assert(content():find("0 to inspect", 1, true), "Checking a snapshot completes its local queue item")
+action("s")
+assert(content():find("0 to inspect", 1, true), "Deferring a snapshot hides its local queue item")
 action("a")
-assert(content():find("", 1, true), "Checked items remain inspectable with their status icon")
-assert(notifications[#notifications].message == "Showing all PRs.", "The filter key must acknowledge the new state")
+assert(content():find("󰒲", 1, true), "Deferred items remain inspectable with their status icon")
+assert(notifications[#notifications].message == "Showing all inbox PRs.", "The filter key must acknowledge the new state")
 action("<C-C>")
 assert(vim.api.nvim_get_current_buf() ~= buffer, "The close shortcut must leave the queue")
 board.open()
@@ -188,75 +198,8 @@ assert(failed_notice.message:find("Synthetic network failure", 1, true)
     and failed_notice.options.id == initial_notice.options.id and failed_notice.options.timeout ~= false,
     "A failed refresh must replace the persistent loader with an error notification")
 
--- A changed head must produce a terminal comparison against the saved assessment.
-item.headRefOid = string.rep("c", 40)
-action("<C-R>")
-callbacks({ host = "github.com", login = "bart", updated_at = os.time(), prs = { item }, coverage = {} })
-for line, text in ipairs(vim.api.nvim_buf_get_lines(buffer, 0, -1, false)) do
-    if text:find("project#42", 1, true) then vim.api.nvim_win_set_cursor(0, { line, 0 }); break end
-end
 local actual_system = vim.system
 package.loaded["octo.config"] = { values = { gh_cmd = "gh" } }
-local compared, fail_reviews
-local function changes_content()
-    return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
-end
-vim.system = function(argv, _, callback)
-    local endpoint = argv[#argv]
-    local data
-    local function comment(body, timestamp, login)
-        return { body = body, updated_at = timestamp, user = { login = login or "colleague" }, html_url = item.url }
-    end
-    if endpoint:find("/compare/", 1, true) then
-        compared = argv
-        data = { status = "ahead", files = { { filename = "example.lua", patch = "@@ -1 +1 @@\n-old\n+new" } } }
-    elseif endpoint:find("/issues/", 1, true) then
-        assert(vim.tbl_contains(argv, "--paginate") and vim.tbl_contains(argv, "--slurp"))
-        data = { { comment("Older comment", "2000-01-01T00:00:00Z") },
-            { comment("New PR comment", "2099-01-01T00:00:00Z"), comment("Own reply", "2099-01-01T00:00:00Z", "bart") } }
-    elseif endpoint:match("/reviews$") then
-        if fail_reviews then
-            callback({ code = 1, stderr = "Synthetic reviews failure" })
-            return
-        end
-        data = { { { body = "New review summary", submitted_at = "2099-01-02T00:00:00Z",
-            state = "CHANGES_REQUESTED", user = { login = "reviewer" }, html_url = item.url },
-            { body = "Draft review", submitted_at = "2099-01-02T00:00:00Z", state = "PENDING" } } }
-    else
-        local inline = comment("New inline comment", "2099-01-03T00:00:00Z")
-        inline.path = "example.lua"
-        data = { { inline } }
-    end
-    callback({ code = 0, stdout = vim.json.encode(data) })
-end
-action("D")
-assert(notifications[#notifications].message:find("Loading changes", 1, true),
-    "The changes key must acknowledge the request before the asynchronous result")
-assert(vim.wait(100, function() return vim.bo.filetype == "markdown" end))
-assert(compared[#compared]:find(string.rep("b", 40) .. "..." .. string.rep("c", 40), 1, true))
-local changes_text = changes_content()
-assert(changes_text:find("+new", 1, true))
-assert(changes_text:find("New PR comment", 1, true) and changes_text:find("New review summary", 1, true)
-    and changes_text:find("New inline comment", 1, true), "D must show comments, review summaries, and inline feedback")
-assert(not changes_text:find("Older comment", 1, true) and not changes_text:find("Own reply", 1, true)
-    and not changes_text:find("Draft review", 1, true), "D must show only new feedback from others")
-vim.cmd("close")
-item.headRefOid = string.rep("b", 40)
-compared = nil
-action("D")
-assert(vim.wait(100, function() return vim.bo.filetype == "markdown" end))
-changes_text = changes_content()
-assert(not compared and changes_text:find("New inline comment", 1, true)
-    and changes_text:find("The PR head matches", 1, true), "D must show feedback on the same head without a compare request")
-vim.cmd("close")
-fail_reviews = true
-action("D")
-assert(vim.wait(100, function() return vim.bo.filetype == "markdown" end))
-changes_text = changes_content()
-assert(changes_text:find("New inline comment", 1, true) and changes_text:find("New PR comment", 1, true)
-    and changes_text:find("## Unavailable\n\n- reviews", 1, true), "D must preserve partial results and report missing sources")
-vim.cmd("close")
-
 local actual_confirm = vim.fn.confirm
 local decision, prompt, merge_argv, finish_merge = 2
 vim.fn.confirm = function(message, _, default)
@@ -299,7 +242,11 @@ vim.api.nvim_set_current_buf(buffer)
 local second = pr()
 second.url, second.number, second.reviews = "https://github.com/example/project/pull/43", 43, { nodes = {} }
 second.updatedAt = vim.NIL
+second.author = vim.NIL
 second.isDraft = true
+second.latestOpinionatedReviews = connection()
+second.reviewRequests = connection({ { requestedReviewer = { login = "alice" } } })
+item.additions, item.deletions = 34, 12
 item.baseRefName, item.reviewDecision = "develop", "APPROVED"
 item.latestOpinionatedReviews = connection({ review("alice", "APPROVED", true) })
 item.reviewRequests = connection({ { requestedReviewer = { login = "ben" } } })
@@ -313,16 +260,19 @@ local function details()
 end
 local positions = {}
 local board_lines = vim.api.nvim_buf_get_lines(buffer, 0, -1, false)
-assert(content():find("✓ 1/2", 1, true), "The approval count must be visible without selection")
-assert(content():find("", 1, true) and not content():find("[Draft]", 1, true),
-    "A colleague's draft must show an icon without selection")
+assert(not content():find("+34", 1, true), "Diff counts belong in the selection details")
 for line, value in ipairs(board_lines) do
     if value:find("project#42", 1, true) then
         positions[1] = line
-        assert(value:find("2026-11-06", 1, true), "The PR row must show the GitHub activity date")
+        assert(value:find("6 Nov", 1, true), "The PR row must show the day and abbreviated month")
+        assert(value:match("project#42  @colleague  6 Nov"), "The PR row must show the author in its own column")
+        assert(value:find("◐ 1/2", 1, true) < value:find("project#42", 1, true))
     elseif value:find("project#43", 1, true) then
         positions[2] = line
-        assert(value:find("—", 1, true), "A missing activity date must show a placeholder")
+        assert(value:match("project#43  —" .. string.rep(" ", 11) .. "—"),
+            "The author and date columns must stay aligned when their values are missing")
+        assert(not value:find("", 1, true), "The separate draft column is obsolete")
+        assert(value:find("○ 0/1", 1, true) < value:find("project#43", 1, true))
     end
 end
 assert(#positions == 2, "Both PR rows must be visible")
@@ -347,18 +297,71 @@ for _, line in ipairs(positions) do
             "Selected details must show the author, base branch, CI result, and review state")
         assert(text:find("Last activity 2026-11-06 10:00:00 UTC", 1, true),
             "Selected details must show the full GitHub activity timestamp")
+        assert(text:find("+34", 1, true) and text:find("−12", 1, true), "Selected details must show the diff counts")
     else
+        assert(text:find("Draft", 1, true), "Draft status remains available for a requested review")
         assert(text:find("CI not reported", 1, true) and not text:find("CI passed", 1, true),
             "Missing CI metadata must never imply success")
         assert(text:find("Last activity unavailable", 1, true), "Missing activity must be explicit in the details")
     end
 end
 
+local function sort_fixture(number, categories, updated_at, additions)
+    local entry = pr()
+    entry.number, entry.url = number, "https://github.com/example/project/pull/" .. number
+    entry.inbox_categories, entry.updatedAt = categories, updated_at
+    entry.additions, entry.deletions = additions, 0
+    return entry
+end
+local newest = sort_fixture(44, { "review" }, "2026-12-10T10:00:00Z", 100)
+newest.latestOpinionatedReviews, newest.reviewRequests = connection({ review("alice", "APPROVED", true) }), connection()
+local team_review = sort_fixture(45, { "team", "followup" }, "2026-12-01T10:00:00Z", 100)
+local smaller = sort_fixture(46, { "team" }, "2026-11-01T10:00:00Z", 1)
+local sort_snapshot = { host = "github.com", login = "bart", updated_at = os.time(),
+    prs = { item, second, newest, team_review, smaller }, coverage = {} }
+board.refresh()
+callbacks(sort_snapshot)
+assert(content():find("10 Dec", 1, true), "Two-digit days must fit in the date column")
+assert(content():find("✓ 1/1", 1, true), "Only full approval uses the check mark in the count column")
+local actual_select = vim.ui.select
+local sort_label, sort_prompt
+vim.ui.select = function(items, options, callback)
+    sort_prompt = options.prompt
+    for _, entry in ipairs(items) do
+        if options.format_item(entry) == sort_label then callback(entry); return end
+    end
+    callback(nil)
+end
+local function locate(text)
+    for line, value in ipairs(vim.api.nvim_buf_get_lines(buffer, 0, -1, false)) do
+        if value:find(text, 1, true) then return line end
+    end
+    error("Missing row: " .. text)
+end
+vim.api.nvim_win_set_cursor(0, { locate("project#42"), 0 })
+sort_label = "Newest activity"
+action("S")
+assert(sort_prompt == "Sort Needs your review")
+assert(locate("project#44") < locate("project#42") and locate("project#42") < locate("project#43"))
+assert(vim.api.nvim_win_get_cursor(0)[1] == locate("project#42"), "Sorting must keep the selected PR under the cursor")
+assert(locate("project#45") < locate("project#46"), "Sorting one group must leave other groups in their own order")
+vim.api.nvim_win_set_cursor(0, { locate("Needs your teams' review"), 0 })
+sort_label = "Smallest diff"
+action("S")
+assert(sort_prompt == "Sort Needs your teams' review" and locate("project#46") < locate("project#45"))
+assert(vim.api.nvim_win_get_cursor(0)[1] == locate("Needs your teams' review"), "Sorting must keep the heading under the cursor")
+board.refresh()
+callbacks(sort_snapshot)
+assert(locate("project#44") < locate("project#42") and locate("project#46") < locate("project#45"),
+    "Refresh must preserve each group's sort order")
+vim.ui.select = actual_select
+
 board.refresh()
 callbacks({ host = "github.com", login = "bart", updated_at = os.time(), prs = { authored }, coverage = {} })
 vim.api.nvim_win_set_cursor(0, { 1, 0 })
 vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buffer })
 local request_details = vim.inspect(details())
+assert(content():match("project#42  @bart"), "The author column must show the login for your own PRs")
 assert(request_details:find("Consider re-requesting @rerequest", 1, true), "Re-request reminder must display without selection")
 for line, text in ipairs(vim.api.nvim_buf_get_lines(buffer, 0, -1, false)) do
     if text:find("project#42", 1, true) then vim.api.nvim_win_set_cursor(0, { line, 0 }); break end
@@ -367,6 +370,70 @@ vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buffer })
 request_details = vim.inspect(details())
 assert(request_details:find("Waiting on @waiting", 1, true) and request_details:find("Address feedback from @respond", 1, true),
     "Selecting an authored PR must show pending reviewers and current-head feedback")
+
+-- GitHub's inbox sections appear in order, and waiting work shows in the default view.
+local inbox_sections = {
+    { "Needs your review", { inbox_categories = { "review", "team" } } },
+    { "Needs your teams' review", { inbox_categories = { "team", "followup" } } },
+    { "Your drafts", { isDraft = true } },
+    { "Waiting for review or checks", { reviewDecision = "REVIEW_REQUIRED" } },
+    { "Needs action", { mergeStateStatus = "BEHIND" } },
+    { "Ready to merge", { mergeStateStatus = "CLEAN", mergeable = "MERGEABLE" } },
+    { "Merging", { isInMergeQueue = true, reviewDecision = "REVIEW_REQUIRED" } },
+}
+local inbox_prs = { sort_fixture(60, { "followup" }, "2026-12-01T10:00:00Z", 1) }
+for i, section in ipairs(inbox_sections) do
+    local entry = sort_fixture(60 + i, {}, "2026-12-01T10:00:00Z", 1)
+    if i > 2 then entry.author.login = "bart" end
+    inbox_prs[#inbox_prs + 1] = vim.tbl_extend("force", entry, section[2])
+end
+action("a")
+board.refresh()
+callbacks({ host = "github.com", login = "bart", updated_at = os.time(), prs = inbox_prs, coverage = {} })
+local previous_row = 0
+for i, section in ipairs(inbox_sections) do
+    local heading = locate("  " .. section[1] .. "  1")
+    local row = locate("project#" .. (60 + i))
+    assert(heading > previous_row and heading < row, "Inbox order or classification changed for " .. section[1])
+    previous_row = row
+end
+for _, old in ipairs({ "Review follow-ups", "Your PRs", "project#60" }) do
+    assert(not content():find(old, 1, true), old .. " should be absent from the inbox")
+end
+
+local comment_followup = sort_fixture(68, { "followup" }, "2026-12-01T10:00:00Z", 1)
+comment_followup.headRefOid = comment_followup.reviews.nodes[1].commit.oid
+comment_followup.recentComments = connection({
+    { author = { login = "colleague" }, updatedAt = "2026-11-06T10:00:00Z" },
+    { author = { login = "bart" }, updatedAt = "2026-11-07T10:00:00Z" },
+})
+local no_followup = sort_fixture(69, { "followup" }, "2026-12-01T10:00:00Z", 1)
+no_followup.headRefOid = no_followup.reviews.nodes[1].commit.oid
+no_followup.comments = connection({ { author = { login = "bart" }, updatedAt = "2026-11-06T10:00:00Z" } })
+vim.list_extend(inbox_prs, { comment_followup, no_followup })
+board.refresh()
+callbacks({ host = "github.com", login = "bart", updated_at = os.time(), prs = inbox_prs, coverage = {} })
+assert(not content():find("project#68", 1, true), "Follow-ups are hidden by default")
+action("F")
+local followup_heading = locate("  Review follow-ups  2")
+assert(followup_heading > locate("project#67") and locate("project#60") > followup_heading)
+assert(locate("project#68") > followup_heading, "A later conversation comment must surface at the same head")
+assert(not content():find("project#69", 1, true), "General activity and your own comments must not create a follow-up")
+vim.api.nvim_win_set_cursor(0, { locate("project#68"), 0 })
+action("s")
+assert(not content():find("project#68", 1, true), "A deferral hides the visible follow-up")
+comment_followup.recentComments.nodes[1].updatedAt = "2099-01-01T00:00:00Z"
+board.refresh()
+callbacks({ host = "github.com", login = "bart", updated_at = os.time(), prs = inbox_prs, coverage = {} })
+assert(locate("project#68") > locate("Review follow-ups"), "New activity must resurface a deferred PR")
+inbox_prs[1].inbox_categories = { "review", "followup" }
+board.refresh()
+callbacks({ host = "github.com", login = "bart", updated_at = os.time(), prs = inbox_prs, coverage = {} })
+assert(locate("project#60") < locate("Needs your teams' review"), "A review request takes precedence over a follow-up")
+assert(locate("  Review follow-ups  1") < locate("project#68"), "A re-requested PR must appear only once")
+action("F")
+assert(not content():find("Review follow-ups", 1, true) and not content():find("project#68", 1, true))
+assert(content():find("project#60", 1, true), "Turning off follow-ups must leave review requests visible")
 
 vim.fn.delete(temporary, "rf")
 print("PASS: review baselines, activity, deterministic fingerprints, account isolation, deferrals, persistence, and board actions")

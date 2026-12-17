@@ -2,8 +2,9 @@ local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":h:h")
 vim.opt.rtp:append(root)
 vim.env.TMUX_PANE = "%1"
 local separator = string.char(31)
-local function pane(session, path, command, window_name)
-    return table.concat({ session, "2", "0", path, "Codex", command, path, window_name or "codex" }, separator)
+local function pane(session, path, command, window_name, window, index)
+    return table.concat({ session, window or "2", index or "0", path, "Codex", command, path, window_name or "codex" },
+        separator)
 end
 local actual_system, actual_executable = vim.system, vim.fn.executable
 vim.fn.executable = function() return 1 end
@@ -63,9 +64,44 @@ vim.notify = function(message) failure_reported = message:find("key2pane failed"
 require("helpers.codex").send("failed selection", { on_success = function() paste_succeeded = true end })
 assert(vim.wait(1000, function() return failure_reported end))
 assert(current_session_sent and not paste_succeeded, "A failed paste must not trigger the success callback")
+
+-- The selection uses actual tmux window numbers and distinguishes panes in the same window.
+local actual_input = vim.ui.input
+local selected, delivered, message
+vim.ui.input = function(options, callback)
+    assert(options.prompt:find("7  " .. directory, 1, true))
+    assert(options.prompt:find("12.0  " .. directory, 1, true))
+    assert(options.prompt:find("12.1  " .. directory, 1, true))
+    callback(selected)
+end
+vim.notify = function(text) message = text end
+vim.system = function(argv, _, callback)
+    local result = { code = 0, stdout = "", stderr = "" }
+    if argv[2] == "list-panes" then
+        result.stdout = table.concat({
+            pane("current", directory, "codex", "codex", "7"),
+            pane("current", directory, "codex", "codex", "12"),
+            pane("current", directory, "codex", "codex", "12", "1"),
+        }, "\n")
+    elseif argv[1] == "key2pane" then
+        delivered = argv[5] .. "." .. argv[7]
+    end
+    callback(result)
+end
+for _, choice in ipairs({ { "7", "7.0" }, { "12.1", "12.1" } }) do
+    selected, delivered = choice[1], nil
+    require("helpers.codex").send("window selection")
+    assert(vim.wait(1000, function() return delivered ~= nil end))
+    assert(delivered == choice[2])
+end
+selected, delivered = "12", nil
+require("helpers.codex").send("ambiguous window selection")
+assert(vim.wait(1000, function() return message ~= nil end))
+assert(delivered == nil and message == "Select a window or pane number from the list.")
+vim.ui.input = actual_input
 vim.notify = actual_notify
 vim.system, vim.fn.executable = actual_system, actual_executable
-print("PASS: worktree routing, Codex startup, literal prompt delivery, focus, cleanup, and existing mappings")
+print("PASS: worktree routing, literal delivery, focus, cleanup, existing mappings, and tmux window selection")
 
 local codex = require("helpers.codex")
 local snippets = {}

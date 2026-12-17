@@ -30,11 +30,11 @@ local cases = {
     { "waiting", { commits = checks({ state = "EXPECTED" }) } },
     { "waiting", { reviewDecision = "REVIEW_REQUIRED" } },
     { "waiting", { mergeStateStatus = "BLOCKED" } },
-    { "waiting", { mergeStateStatus = "BEHIND" } },
+    { "action", { mergeStateStatus = "BEHIND" } },
     { "waiting", { mergeStateStatus = "UNKNOWN" } },
     { "waiting", { mergeable = "UNKNOWN" } },
     { "waiting", { mergeStateStatus = "UNSTABLE" } },
-    { "waiting", { isInMergeQueue = true } },
+    { "merging", { isInMergeQueue = true, commits = checks({ state = "PENDING" }) } },
     { "ready", { commits = checks(vim.NIL), reviewDecision = vim.NIL } },
     { "ready", { mergeStateStatus = "HAS_HOOKS" } },
 }
@@ -135,6 +135,8 @@ run("ready", { page({ pr({ mergeStateStatus = "BLOCKED" }), pr() }) })
 assert(#picked.items == 1 and picked.items[1]:find("Ready to merge"), "Blocked PR was marked ready")
 run("ready", { page({}) })
 assert(not picked and notices[#notices][1]:find("No PRs"), "Empty result was not reported")
+run("merging", { page({ pr({ isInMergeQueue = true }), pr() }) })
+assert(#picked.items == 1 and picked.items[1]:find("In merge queue", 1, true), "Merge queue filter failed")
 
 -- API failures must not display partial results as a complete list.
 run("action", {
@@ -297,7 +299,7 @@ local spec = dofile(root .. "/nvim/lua/plugins/octo.lua")
 local keys = {}
 for _, mapping in ipairs(spec.keys) do keys[#keys + 1] = mapping[1] end
 assert(vim.deep_equal(keys, {
-    "<leader>pc", "<leader>pp", "<leader>pi", "<leader>pr", "<leader>pt", "<leader>pd", "<leader>pw", "<leader>pa",
+    "<leader>pc", "<leader>po", "<leader>pp", "<leader>pi", "<leader>pr", "<leader>pt", "<leader>pd", "<leader>pw", "<leader>pa",
     "<leader>pm",
 }))
 vim.system = real_system
